@@ -23,6 +23,8 @@
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
 #include "research/commissioning.hpp"
+#include "research/ota_core.hpp"
+#include "research/ota_service.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -74,6 +76,7 @@ static void calc_task(void *arg)
 // ──────────────────────────────────────────────────────────────
 extern "C" void app_main(void)
 {
+    iqota::start_trial_guard();
     ESP_LOGI(TAG, "CylinderIQ Hub V2 — S3 booting");
 
     // ── 1. NVS ───────────────────────────────────────────────
@@ -99,6 +102,8 @@ extern "C" void app_main(void)
 
     // ── 4. WiFi SoftAP ───────────────────────────────────────
     wifi_ap_init();
+    const auto ota_err=ciq::ota_service_init();
+    if(ota_err!=ESP_OK)ESP_LOGE(TAG,"OTA disabled: %s",esp_err_to_name(ota_err));
 
     // ── 5. HTTP server ───────────────────────────────────────
     // HTTP starts after archive initialization below.
