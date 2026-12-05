@@ -20,6 +20,7 @@
 #include "uart_bridge.h"
 #include "wifi_ap.h"
 #include "buttons.h"
+#include "research/archive_runtime.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -98,11 +99,14 @@ extern "C" void app_main(void)
     wifi_ap_init();
 
     // ── 5. HTTP server ───────────────────────────────────────
-    http_server_start();
+    // HTTP starts after archive initialization below.
 
     // ── 6. BLE server ────────────────────────────────────────
     // NimBLE host task is started internally by ble_server_init().
     ble_server_init();
+
+    ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
+    http_server_start();
 
     // ── 7. Hardware Commissioning Buttons ─────────────────────
     // Legacy pairing/toggle buttons not started in monitoring-only research build.
