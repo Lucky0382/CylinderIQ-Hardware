@@ -27,6 +27,7 @@
 #include "research/ota_service.hpp"
 #include "research/diagnostics.hpp"
 #include "research/tap_event_store.hpp"
+#include "research/calibration_runtime.hpp"
 #include "research/clock_archive.hpp"
 #include "research/tap_raw_archive.hpp"
 
@@ -118,6 +119,7 @@ extern "C" void app_main(void)
     ble_server_init();
 
     ciq::tap_event_init(); // allocate persistent event index before raw archives
+    ciq::calibration_init();
     ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
     ciq::raw_archive_init();
     ciq::tap_raw_archive_init();

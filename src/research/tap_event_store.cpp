@@ -128,6 +128,21 @@ void tap_event_init(){
     }
     ESP_LOGI(tag,"Ledger restored: %u records, status %s",unsigned(ledger->count()),esp_err_to_name(storage_error));
 }
+bool tap_event_completed(const Ieee& ieee,uint64_t boot,uint64_t id,uint64_t& start,uint64_t& stop){
+    if(!mutex||!ledger)return false;
+    xSemaphoreTake(mutex,portMAX_DELAY);
+    bool started=false,completed=false;uint64_t a=0,b=0;
+    if(storage_ok)for(size_t i=0;i<ledger->count();++i){
+        const auto& r=*ledger->at(i);const auto& k=r.event.key;
+        if(r.ieee!=ieee||k.boot!=boot||k.id!=id)continue;
+        if(r.event.kind==1){started=true;a=r.event.edge_ms;}
+        else if(r.event.kind==2){completed=true;b=r.event.edge_ms;}
+        else completed=false;
+    }
+    xSemaphoreGive(mutex);
+    if(!started||!completed||a>=b)return false;
+    start=a;stop=b;return true;
+}
 void tap_event_enqueue(const char* frame){
     TapEventRecord r;
     if(!queue||!parse_tap_record(frame,r)||xQueueSend(queue,&r,0)!=pdTRUE)++queue_drops;
