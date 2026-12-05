@@ -8,6 +8,7 @@
 #include "uart_proxy.h"
 #include "zigbee_coord.h"
 #include "nvs_flash.h"
+#include "../src/research/ota_core.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -106,6 +107,7 @@ static void console_rx_task(void *arg)
 
 extern "C" void app_main(void)
 {
+    iqota::start_trial_guard();
     ESP_LOGI(TAG, "CylinderIQ Hub V2 — C6 Dedicated Zigbee Coordinator booting");
 
     // ── 0. NVS flash init (required for RF calibration and Zigbee network parameters)
