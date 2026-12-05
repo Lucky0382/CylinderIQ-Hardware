@@ -110,7 +110,7 @@ extern "C" void app_main(void)
     // sensor_task: one-wire is slow (750 ms/cycle), pin to core 0
     xTaskCreatePinnedToCore(
         sensors_task, "sensors",
-        4096, NULL, 5,
+        12288, NULL, 5,
         NULL, 0);
 
     // calc_task: lightweight math, core 0 alongside sensor_task
