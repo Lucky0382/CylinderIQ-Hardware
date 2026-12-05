@@ -75,6 +75,15 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddBoolToObject(s, "settling_timeout", r->settling_timeout);
     cJSON_AddBoolToObject(s, "valid", r->valid);
     cJSON_AddNumberToObject(s, "phase", r->phase);
+    char stamp[24];
+    snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->flow_edge_ms));
+    cJSON_AddStringToObject(s,"flow_edge_mono_ms",stamp);
+    snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->flow_sequence));
+    cJSON_AddStringToObject(s,"flow_sequence",stamp);
+    snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->sample_ms));
+    if(r->sample_ms)cJSON_AddStringToObject(s,"sample_mono_ms",stamp);
+    else cJSON_AddNullToObject(s,"sample_mono_ms");
+    cJSON_AddNumberToObject(s,"sensor_revision",r->sensor_revision);
     cJSON_AddNumberToObject(s, "ha_reference_35c_litres", r->ha_reference_litres);
     cJSON_AddNumberToObject(s, "raw_50c_litres", r->actual_usable_litres);
     cJSON_AddStringToObject(s, "leak_status", "not_installed");
@@ -515,6 +524,11 @@ void api_dispatch(const char *method,
 {
     *resp_status = 200;
     *resp_body   = NULL;
+
+    // The legacy API is read-only in this interim research build.
+    if(strcmp(method,"GET")!=0) {
+        *resp_status=503;*resp_body=make_error("legacy configuration disabled; research commissioning pending");return;
+    }
 
     // ── V1 compatibility: GET /sensor/<name> ─────────────────
     if (strncmp(path, "/sensor/", 8) == 0) {
