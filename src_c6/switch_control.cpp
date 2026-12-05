@@ -3,6 +3,7 @@
 
 #include "switch_control.h"
 #include "zigbee_coord.h"
+#include "research/tapiq_runtime.hpp"
 
 #include <string.h>
 #include <stdio.h>
@@ -111,6 +112,57 @@ static char* roles_response() {
     char* out=ok?cJSON_PrintUnformatted(root):nullptr;cJSON_Delete(root);return out;
 }
 
+static bool add_u64_string(cJSON* root,const char* name,uint64_t value){
+    char text[24];snprintf(text,sizeof(text),"%llu",static_cast<unsigned long long>(value));
+    return cJSON_AddStringToObject(root,name,text)!=nullptr;
+}
+static char* tapiq_snapshot_json(unsigned index,const ciq::TapDeviceSnapshot& s,unsigned total){
+    auto* root=cJSON_CreateObject();if(!root)return nullptr;
+    char ieee[17];for(unsigned i=0;i<8;++i)snprintf(ieee+2*i,3,"%02X",unsigned(s.ieee[7-i]));
+    const auto& v=s.data;
+    bool ok=cJSON_AddNumberToObject(root,"v",1)&&cJSON_AddNumberToObject(root,"index",index)&&
+        cJSON_AddNumberToObject(root,"total",total)&&cJSON_AddStringToObject(root,"ieee",ieee)&&
+        cJSON_AddBoolToObject(root,"address_known",s.address_known)&&
+        cJSON_AddBoolToObject(root,"model_verified",s.model_verified)&&
+        cJSON_AddStringToObject(root,"clock","c6_monotonic_ms")&&add_u64_string(root,"now_ms",s.now_ms)&&
+        cJSON_AddBoolToObject(root,"snapshot_only",true)&&cJSON_AddBoolToObject(root,"durable",false)&&
+        add_u64_string(root,"gaps",v.gaps)&&add_u64_string(root,"abandoned",v.abandoned)&&
+        add_u64_string(root,"boot_changes",v.boot_changes)&&add_u64_string(root,"duplicates",v.duplicates)&&
+        add_u64_string(root,"conflicts",v.conflicts);
+    if(ok&&v.sample_known){
+        const auto& b=v.sample;auto* o=cJSON_AddObjectToObject(root,"sample");
+        ok=o&&add_u64_string(o,"boot",b.boot)&&add_u64_string(o,"seq",b.seq)&&
+            add_u64_string(o,"attempt_ms",b.attempt_ms)&&add_u64_string(o,"received_c6_ms",v.sample_rx_ms)&&
+            cJSON_AddBoolToObject(o,"scan_ok",b.scan_ok)&&
+            (b.conversion_delta==tapiq::no_conversion?cJSON_AddNullToObject(o,"conversion_ms")!=nullptr:
+             add_u64_string(o,"conversion_ms",b.attempt_ms+b.conversion_delta));
+        auto* a=ok?cJSON_AddArrayToObject(o,"readings"):nullptr;ok=a!=nullptr;
+        for(uint8_t i=0;ok&&i<b.count;++i){
+            const auto& r=b.readings[i];auto* item=cJSON_CreateObject();
+            if(!item){ok=false;break;}cJSON_AddItemToArray(a,item);
+            char rom[17];for(unsigned j=0;j<8;++j)snprintf(rom+2*j,3,"%02X",unsigned(r.rom[j]));
+            ok=cJSON_AddStringToObject(item,"rom",rom)&&cJSON_AddNumberToObject(item,"quality",r.quality)&&
+                add_u64_string(item,"read_ms",b.attempt_ms+r.read_delta)&&
+                (r.quality==0?cJSON_AddNumberToObject(item,"raw16",r.raw16):cJSON_AddNullToObject(item,"raw16"))&&
+                (r.quality==0?cJSON_AddNumberToObject(item,"celsius",double(r.raw16)/16):cJSON_AddNullToObject(item,"celsius"));
+        }
+    }else if(ok)ok=cJSON_AddNullToObject(root,"sample")!=nullptr;
+    if(ok&&v.ambient_known){
+        const auto& a=v.ambient;auto* o=cJSON_AddObjectToObject(root,"ambient");
+        ok=o&&add_u64_string(o,"boot",a.boot)&&add_u64_string(o,"sample_ms",a.ms)&&
+            add_u64_string(o,"received_c6_ms",v.ambient_rx_ms)&&cJSON_AddNumberToObject(o,"quality",a.quality)&&
+            (a.quality==0?cJSON_AddNumberToObject(o,"temperature_c",double(a.temp_tenths)/10):cJSON_AddNullToObject(o,"temperature_c"))&&
+            (a.quality==0?cJSON_AddNumberToObject(o,"rh_pct",double(a.rh_tenths)/10):cJSON_AddNullToObject(o,"rh_pct"));
+    }else if(ok)ok=cJSON_AddNullToObject(root,"ambient")!=nullptr;
+    if(ok&&v.event_known){
+        const auto& e=v.event;auto* o=cJSON_AddObjectToObject(root,"event");
+        ok=o&&add_u64_string(o,"boot",e.key.boot)&&add_u64_string(o,"id",e.key.id)&&
+            cJSON_AddNumberToObject(o,"revision",e.key.revision)&&cJSON_AddNumberToObject(o,"kind",e.kind)&&
+            add_u64_string(o,"edge_ms",e.edge_ms)&&add_u64_string(o,"received_c6_ms",v.event_rx_ms)&&
+            cJSON_AddBoolToObject(o,"acknowledged",false);
+    }else if(ok)ok=cJSON_AddNullToObject(root,"event")!=nullptr;
+    char* out=ok?cJSON_PrintUnformatted(root):nullptr;cJSON_Delete(root);return out;
+}
 void switch_control_dispatch(const char *method,
                              const char *path,
                              const char *body,
@@ -203,6 +255,22 @@ void switch_control_dispatch(const char *method,
         }
         *out_body=cJSON_PrintUnformatted(root);cJSON_Delete(root);
         *out_status=*out_body?200:503;return;
+    }
+
+    // Bench snapshot: one inventory index; no archival or control authority.
+    if(strcmp(method,"GET")==0&&strncmp(path,"/tapiq/",7)==0){
+        const char* p=path+7;unsigned index=0;
+        if(!*p){*out_status=400;*out_body=strdup("{\"error\":\"invalid index\"}");return;}
+        for(;*p;++p){
+            if(*p<'0'||*p>'9'||index>31){*out_status=400;*out_body=strdup("{\"error\":\"invalid index\"}");return;}
+            index=index*10+unsigned(*p-'0');
+        }
+        if(index>31){*out_status=400;*out_body=strdup("{\"error\":\"invalid index\"}");return;}
+        ciq::TapDeviceSnapshot s;unsigned total=0;
+        if(!ciq::tap_device_snapshot(index,s,total)){
+            *out_status=404;*out_body=strdup("{\"error\":\"device not discovered\"}");return;
+        }
+        *out_body=tapiq_snapshot_json(index,s,total);*out_status=*out_body?200:503;return;
     }
 
     // One IEEE device per page, keeping escaped UART response bounded.
