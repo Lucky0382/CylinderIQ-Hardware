@@ -14,8 +14,8 @@ int main(){
     m.session=42;m.op=Op::manifest;m.offset=256;m.size=32;assert(encode(m,f)&&decode(f.bytes.data(),f.size,x));
     m.size=31;assert(!encode(m,f));
     m.op=Op::status;m.offset=0;m.size=0;assert(encode(m,f)&&decode(f.bytes.data(),f.size,x));
-    m.response=true;m.size=30;m.data[0]=0;assert(encode(m,f)&&decode(f.bytes.data(),f.size,x)&&x.response);
-    m.size=29;assert(!encode(m,f));
+    m.response=true;m.size=38;m.data[0]=0;assert(encode(m,f)&&decode(f.bytes.data(),f.size,x)&&x.response);
+    m.size=37;assert(!encode(m,f));
     uint8_t nonce[16]{},digest[32]{};nonce[0]=9;digest[31]=5;
     auto a=auth_message(Op::begin,nonce,0x1234,0x8765,digest);
     assert(a[8]==3&&a[9]==9&&get(a.data()+25,8)==0x1234&&get(a.data()+33,4)==0x8765&&a[68]==5);
