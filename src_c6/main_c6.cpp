@@ -59,19 +59,19 @@ static void console_rx_task(void *arg)
                 ESP_LOGI(TAG, "=== COORDINATOR STATUS ===");
                 ESP_LOGI(TAG, "Network:       channel=%d PAN=0x%04X online=%s", ch, pan, online ? "YES" : "NO");
                 ESP_LOGI(TAG, "TOP switch:    paired=%d short=0x%04X state=%s ep=%d",
-                         top.paired, top.short_addr, top.on ? "ON" : "OFF", top.endpoint);
+                         top.paired, top.short_addr, top.state_known ? (top.on ? "ON" : "OFF") : "UNKNOWN", top.endpoint);
                 ESP_LOGI(TAG, "BOTTOM switch: paired=%d short=0x%04X state=%s ep=%d",
-                         bot.paired, bot.short_addr, bot.on ? "ON" : "OFF", bot.endpoint);
+                         bot.paired, bot.short_addr, bot.state_known ? (bot.on ? "ON" : "OFF") : "UNKNOWN", bot.endpoint);
                 ESP_LOGI(TAG, "SHOWER valve:  paired=%d short=0x%04X state=%s ep=%d",
-                         shw.paired, shw.short_addr, shw.on ? "OPEN" : "CLOSED", shw.endpoint);
+                         shw.paired, shw.short_addr, shw.state_known ? (shw.on ? "OPEN" : "CLOSED") : "UNKNOWN", shw.endpoint);
                 ESP_LOGI(TAG, "BATH valve:    paired=%d short=0x%04X state=%s ep=%d",
-                         bth.paired, bth.short_addr, bth.on ? "OPEN" : "CLOSED", bth.endpoint);
+                         bth.paired, bth.short_addr, bth.state_known ? (bth.on ? "OPEN" : "CLOSED") : "UNKNOWN", bth.endpoint);
                 ESP_LOGI(TAG, "Pairing window: open=%d target=%s remaining=%ds",
                          ps.open, tgt, ps.remaining_s);
                 ESP_LOGI(TAG, "==========================");
             } else if (strcmp(line, "reset") == 0 || strcmp(line, "r") == 0) {
                 ESP_LOGW(TAG, "Console CMD: Resetting Zigbee network to factory default...");
-                zigbee_coord_reset_network();
+                ESP_LOGW(TAG,"Network reset disabled in discovery-only research build");
             } else if (strcmp(line, "top_on") == 0 || strcmp(line, "on") == 0) {
                 ESP_LOGI(TAG, "Console CMD: Turn TOP switch ON");
                 zigbee_coord_switch_set(SWITCH_TOP, true);
@@ -110,35 +110,25 @@ extern "C" void app_main(void)
 
     // ── 0. NVS flash init (required for RF calibration and Zigbee network parameters)
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
+    // Preserve network/configuration data on storage errors; no automatic erase.
     ESP_ERROR_CHECK(err);
 
     // Dedicated Zigbee NVS partition required by esp-zigbee-sdk platform datasets
     esp_err_t zb_err = nvs_flash_init_partition("zigbee");
-    if (zb_err == ESP_ERR_NVS_NO_FREE_PAGES || zb_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase_partition("zigbee"));
-        zb_err = nvs_flash_init_partition("zigbee");
-    }
-    if (zb_err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize 'zigbee' partition: %s", esp_err_to_name(zb_err));
-    } else {
-        ESP_LOGI(TAG, "Dedicated 'zigbee' NVS partition initialized successfully");
-    }
+    // Explicit recovery required for corrupt or incompatible storage.
+    ESP_ERROR_CHECK(zb_err);
 
 
     // ── 1. UART bridge to S3 ─────────────────────────────────
     uart_proxy_init();
+    zigbee_coord_init(); // initialize inventory mutex before UART receiver can query it
 
     xTaskCreatePinnedToCore(
         uart_proxy_rx_task, "uart_rx",
         4096, NULL, 4,
         NULL, 0);
 
-    // ── 2. Zigbee coordinator ────────────────────────────────
-    zigbee_coord_init();
+    // Coordinator initialization completed before receiver startup.
 
     // ── 3. Console interactive command task ──────────────────
     xTaskCreate(console_rx_task, "console_cmd", 3072, NULL, 3, NULL);
