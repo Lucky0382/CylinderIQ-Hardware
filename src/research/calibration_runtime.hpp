@@ -7,4 +7,5 @@ cJSON* calibration_request(const cJSON* body,bool truth,int& status);
 cJSON* calibration_page(unsigned after,unsigned limit);
 cJSON* recovery_request(const cJSON* body,int& status);
 cJSON* fusion_request(const cJSON* body,int& status);
+cJSON* energy_request(const cJSON* body,int& status);
 }

@@ -2,6 +2,7 @@
 #include "calibration_session.hpp"
 #include "recovery_profile.hpp"
 #include "fusion_candidate.hpp"
+#include "draw_energy_runtime.hpp"
 #include "tap_raw_archive.hpp"
 #include "flow_correlation_runtime.hpp"
 #include "tap_event_store.hpp"
@@ -343,6 +344,70 @@ cJSON* fusion_request(const cJSON* body,int& status){
     storage_error=write('f',unsigned(index-1),bytes.data(),bytes.size());
     if(storage_error!=ESP_OK){storage_ok=false;return error(status,503,"fusion commit failed");}
     s.fusion=r;s.fusion_known=true;status=200;return row(index-1);
+}
+cJSON* energy_request(const cJSON* body,int& status){
+    if(!mutex||!sessions)return error(status,503,"calibration unavailable");
+    Guard guard;if(!storage_ok)return error(status,503,"calibration storage locked");
+    const char* keys[]={"session_id","upstream_threshold_mc"};int32_t index=0,threshold=0;
+    if(!fields(body,keys,2)||!integer(body,"session_id",index,1,int32_t(count))||
+       !integer(body,"upstream_threshold_mc",threshold,-55000,125000))return error(status,400,"invalid energy request");
+    const auto& s=sessions[index-1];const auto& l=s.lock;const auto& t=l.trial;const auto& f=s.fusion;
+    if(!s.fusion_known||t.path!=OutletPath::hot||!completed(l))return error(status,409,"completed hot-path fusion holdout required");
+    for(unsigned j=0;j<unsigned(index-1);++j)if((f.training_mask&(uint64_t(1)<<j))&&!completed(sessions[j].lock))
+        return error(status,409,"training invalidated");
+    const auto info=archive_info();char boot[33],ieee[17];ciqdiag::hex(t.boot.data(),16,boot);ciqdiag::hex(l.origin.ieee.data(),8,ieee);
+    if(!info.available||std::strcmp(info.boot_id,boot))return error(status,409,"original S3 archive unavailable");
+    const auto evidence=draw_evidence(boot,f.flow_start,f.flow_stop,f.sensor_revision,double(threshold)/1000,
+        double(f.min_ml)/1000,double(f.estimate_ml)/1000,double(f.max_ml)/1000);
+    if(!evidence.complete)return error(status,409,"model archive scan unavailable or interrupted");
+    const auto scan=tap_thermal_scan(l.origin.ieee,l.rom,l.origin.boot,l.start_leaf_ms,l.stop_leaf_ms,t.path,double(t.threshold_mc)/1000,double(f.ambient_mc)/1000);
+    TransitBracket transit{};uint64_t downstream_lo=0,downstream_hi=0;
+    if(scan.complete_scan&&scan.arrival.quality==ThermalQuality::valid&&scan.arrival.first_seq==f.arrival_first_seq&&scan.arrival.last_seq==f.arrival_last_seq){
+        const auto a=clock_align(boot,ieee,l.origin.boot,scan.arrival.lower_ms);
+        const auto b=clock_align(boot,ieee,l.origin.boot,scan.arrival.upper_ms);
+        if(a.quality==AlignmentQuality::valid&&b.quality==AlignmentQuality::valid){
+            downstream_lo=a.min_s3_ms;downstream_hi=b.max_s3_ms;
+            transit=propagation(evidence.source,downstream_lo,downstream_hi);
+        }
+    }
+    if(!completed(l))return error(status,409,"event invalidated");
+    for(unsigned j=0;j<unsigned(index-1);++j)if((f.training_mask&(uint64_t(1)<<j))&&!completed(sessions[j].lock))
+        return error(status,409,"training invalidated");
+    auto* o=cJSON_CreateObject();if(!o)return nullptr;
+    cJSON_AddNumberToObject(o,"v",1);cJSON_AddNumberToObject(o,"session_id",index);cJSON_AddStringToObject(o,"boot_id",boot);
+    cJSON_AddStringToObject(o,"mode","retrospective_shadow");cJSON_AddBoolToObject(o,"not_holdout_prediction_lock",true);
+    cJSON_AddNumberToObject(o,"upstream_threshold_mc_operator",threshold);cJSON_AddNumberToObject(o,"downstream_threshold_mc",t.threshold_mc);
+    cJSON_AddBoolToObject(o,"propagation_valid",transit.valid);
+    if(evidence.source.valid){ciqdiag::add_u64(o,"upstream_lower_ms",evidence.source.lower_ms);ciqdiag::add_u64(o,"upstream_upper_ms",evidence.source.upper_ms);
+        ciqdiag::add_u64(o,"upstream_first_seq",evidence.source.first_seq);ciqdiag::add_u64(o,"upstream_last_seq",evidence.source.last_seq);}
+    if(downstream_hi){ciqdiag::add_u64(o,"downstream_lower_ms",downstream_lo);ciqdiag::add_u64(o,"downstream_upper_ms",downstream_hi);}
+    if(transit.valid){ciqdiag::add_u64(o,"propagation_lower_ms",transit.lower_ms);ciqdiag::add_u64(o,"propagation_upper_ms",transit.upper_ms);}
+    const auto& h=evidence.heat;cJSON_AddBoolToObject(o,"draw_heat_proxy_valid",h.valid);
+    cJSON_AddNullToObject(o,"net_cylinder_energy_kwh");cJSON_AddNullToObject(o,"fusion_absolute_usable_l");
+    if(h.valid){
+        cJSON_AddNumberToObject(o,"mean_hot_pipe_c",h.mean_outlet_c);cJSON_AddNumberToObject(o,"mean_inlet_pipe_c",h.mean_inlet_c);
+        cJSON_AddNumberToObject(o,"draw_heat_proxy_kwh",h.kwh);cJSON_AddNumberToObject(o,"min_sample_proxy_kwh",h.min_proxy_kwh);cJSON_AddNumberToObject(o,"max_sample_proxy_kwh",h.max_proxy_kwh);
+        ciqdiag::add_u64(o,"heat_first_model_seq",h.first_seq);ciqdiag::add_u64(o,"heat_last_model_seq",h.last_seq);
+    }
+    const auto& p=evidence.comparison;cJSON_AddBoolToObject(o,"paired_reference_valid",p.valid);
+    if(p.valid){
+        ciqdiag::add_u64(o,"before_model_seq",p.before_seq);ciqdiag::add_u64(o,"after_model_seq",p.after_seq);
+        ciqdiag::add_u64(o,"before_sample_ms",p.before_ms);ciqdiag::add_u64(o,"after_sample_ms",p.after_ms);
+        cJSON_AddNumberToObject(o,"ha_35_before_l",p.before.reference_35c_l);cJSON_AddNumberToObject(o,"ha_35_after_l",p.after.reference_35c_l);
+    }
+    auto* targets=cJSON_AddArrayToObject(o,"targets");if(!targets){cJSON_Delete(o);return nullptr;}
+    for(unsigned i=0;i<comparison_count;++i){
+        auto* item=cJSON_CreateObject();if(!item||!cJSON_AddItemToArray(targets,item)){cJSON_Delete(item);cJSON_Delete(o);return nullptr;}
+        cJSON_AddNumberToObject(item,"target_c",comparison_targets[i]);
+        if(p.valid){
+            cJSON_AddNumberToObject(item,"ciq_raw_before_l",p.before.comparison_raw_l[i]);cJSON_AddNumberToObject(item,"ciq_raw_after_l",p.after.comparison_raw_l[i]);
+            cJSON_AddNumberToObject(item,"ciq_gated_before_l",p.before.comparison_gated_l[i]);cJSON_AddNumberToObject(item,"ciq_gated_after_l",p.after.comparison_gated_l[i]);
+            cJSON_AddNumberToObject(item,"ciq_gated_change_l",p.after.comparison_gated_l[i]-p.before.comparison_gated_l[i]);
+        }
+        const auto equivalent=h.valid?energy_equivalent_l(h.kwh,comparison_targets[i],h.mean_inlet_c):EnergyVolume{};
+        if(equivalent.valid)cJSON_AddNumberToObject(item,"draw_energy_equivalent_l",equivalent.litres);else cJSON_AddNullToObject(item,"draw_energy_equivalent_l");
+    }
+    status=200;return o;
 }
 cJSON* calibration_page(unsigned after,unsigned limit){
     if(!mutex||!limit||limit>8)return nullptr;
