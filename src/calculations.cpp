@@ -12,8 +12,10 @@
 static const char* TAG="research_calc";
 static SemaphoreHandle_t s_mutex=nullptr;
 static calc_result_t s_result{};
-static ciq::GateConfig s_config; // agreed default 120 L, 50 C
+static ciq::GateConfig s_config; // agreed default 120 L, 42 C
 static ciq::FlowGate s_gate(s_config);
+static ciq::ThresholdBank s_comparison(s_config);
+static_assert(CIQ_COMPARISON_COUNT == ciq::comparison_count, "comparison schema mismatch");
 static uint32_t s_revision=0;
 static bool s_revision_known=false;
 static float s_previous_tundish=NAN;
@@ -29,6 +31,10 @@ static calc_result_t empty_result(){
     r.showers_remaining=r.baths_remaining=r.recovery_min=r.cost_pence=NAN;
     r.tundish_surge_delta=NAN;r.phase=3;
     r.target_c=s_config.target_c;r.capacity_l=s_config.capacity_l;
+    for(size_t i=0;i<ciq::comparison_count;++i) {
+        r.comparison_target_c[i]=ciq::comparison_targets[i];
+        r.comparison_raw_l[i]=r.comparison_gated_l[i]=NAN;
+    }
     return r;
 }
 void calc_init(void) {
@@ -45,11 +51,12 @@ void calc_run(void) {
     const auto s=sensors_get();
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
     if(!s_revision_known||s_revision!=s.config_revision) {
-        s_gate=ciq::FlowGate(s_config);s_revision=s.config_revision;s_revision_known=true;
+        s_gate=ciq::FlowGate(s_config);s_comparison=ciq::ThresholdBank(s_config);s_revision=s.config_revision;s_revision_known=true;
         s_previous_tundish=NAN;s_tundish_ms=0;
     }
     const ciq::ThermalSample input{s.sample_ms,s.hot_outlet,s.cylinder_inlet,s.mains_supply,s.valid};
     const auto g=s_gate.update(now,flow.known,flow.active,input);
+    const auto comparisons=s_comparison.update(now,flow.known,flow.active,input);
     const auto reference=ciq::ha_reference(s.hot_outlet,s.cylinder_inlet,s.valid);
     // Tundish thermal observation only, no inferred PRV actuation or commands.
     float surge=NAN;
@@ -70,6 +77,10 @@ void calc_run(void) {
     r.phase=static_cast<int>(g.phase);r.held=g.held;r.settling_timeout=g.timed_out;
     r.actual_usable_litres=value(g.raw);r.ha_reference_litres=value(reference);
     r.usable_litres=value(g.displayed);
+    for(size_t i=0;i<ciq::comparison_count;++i) {
+        r.comparison_raw_l[i]=value(comparisons[i].raw);
+        r.comparison_gated_l[i]=value(comparisons[i].displayed);
+    }
     r.snapshot_usable=g.held?r.usable_litres:NAN;
     r.valid=g.displayed.valid;r.initialized=true;
     if(r.valid){
