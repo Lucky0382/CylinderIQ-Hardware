@@ -2,6 +2,7 @@
 #include "calculations.h"
 #include "research/research_thermal.hpp"
 #include "research/flow_gpio.hpp"
+#include "research/archive_runtime.hpp"
 #include "nvs_store.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -88,6 +89,23 @@ void calc_run(void) {
         if(std::isfinite(s_shower)&&s_shower>0)r.showers_remaining=std::floor(r.usable_litres/s_shower);
         if(std::isfinite(s_bath)&&s_bath>0)r.baths_remaining=std::floor(r.usable_litres/s_bath);
     }
+    ciq::ArchiveRecord record{};
+    record.mono_ms=now;record.sample_ms=s.sample_ms;record.tundish_sample_ms=s.tundish_sample_ms;
+    record.flow_edge_ms=flow.edge_ms;record.flow_sequence=flow.sequence;
+    record.sensor_revision=s.config_revision;record.phase=static_cast<uint8_t>(r.phase);
+    record.flags=(s.valid?ciq::sensor_valid:0)|(r.valid?ciq::estimate_valid:0)|
+        (r.flow_known?ciq::flow_known:0)|(r.flow_active?ciq::flow_active:0)|
+        (r.held?ciq::held:0)|(r.settling_timeout?ciq::settling_timeout:0);
+    record.temperature_c[0]=r.hot_outlet;record.temperature_c[1]=r.cylinder_inlet;
+    record.temperature_c[2]=r.mains_supply;record.temperature_c[3]=r.tundish;
+    record.target_c=r.target_c;record.capacity_l=r.capacity_l;
+    record.raw_l=r.actual_usable_litres;record.gated_l=r.usable_litres;
+    record.reference_35c_l=r.ha_reference_litres;
+    for(size_t i=0;i<ciq::comparison_count;++i) {
+        record.comparison_raw_l[i]=r.comparison_raw_l[i];
+        record.comparison_gated_l[i]=r.comparison_gated_l[i];
+    }
+    ciq::archive_observe(record);
     // Recovery time, cost and flow rate remain null until models are calibrated.
     xSemaphoreTake(s_mutex,portMAX_DELAY);s_result=r;xSemaphoreGive(s_mutex);
 }
