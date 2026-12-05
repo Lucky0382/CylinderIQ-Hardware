@@ -1,5 +1,8 @@
 #include "calibration_runtime.hpp"
 #include "calibration_session.hpp"
+#include "recovery_profile.hpp"
+#include "tap_raw_archive.hpp"
+#include "flow_correlation_runtime.hpp"
 #include "tap_event_store.hpp"
 #include "clock_archive.hpp"
 #include "archive_runtime.hpp"
@@ -14,7 +17,7 @@
 namespace ciq {
 namespace {
 constexpr const char* partition="iq_events",*ns="iq_cal_v2";
-struct Session {CalibrationLock lock{};CalibrationTruth truth{};bool measured=false;};
+struct Session {CalibrationLock lock{};CalibrationTruth truth{};RecoveryEvidence recovery{};bool measured=false,recovery_known=false;};
 Session* sessions=nullptr;
 unsigned count=0;
 bool storage_ok=false;
@@ -66,6 +69,8 @@ esp_err_t load(){
         e=nvs_get_blob(h,k,b.data(),&len);
         if(e==ESP_ERR_NVS_NOT_FOUND){
             gap=true;key(k,'m',i);size_t m=0;e=nvs_get_blob(h,k,nullptr,&m);
+            if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return ESP_ERR_INVALID_CRC;}
+            key(k,'r',i);e=nvs_get_blob(h,k,nullptr,&m);
             if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return ESP_ERR_INVALID_CRC;}continue;
         }
         auto& s=sessions[i];if(e!=ESP_OK||gap||!decode_calibration(b.data(),len,s.lock)||s.lock.trial.event_id!=i+1){nvs_close(h);return ESP_ERR_INVALID_CRC;}
@@ -73,6 +78,12 @@ esp_err_t load(){
         key(k,'m',i);TruthBytes m{};len=m.size();e=nvs_get_blob(h,k,m.data(),&len);
         if(e==ESP_OK){if(!decode_truth(m.data(),len,uint32_t(outlet_get(b.data()+152,4)),s.truth)){nvs_close(h);return ESP_ERR_INVALID_CRC;}s.measured=true;}
         else if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return e;}
+        key(k,'r',i);RecoveryBytes rb{};len=rb.size();e=nvs_get_blob(h,k,rb.data(),&len);
+        if(e==ESP_OK){
+            if(!s.measured||!training_eligible(measured_trial(s.lock,s.truth))||
+               !decode_recovery(rb.data(),len,uint32_t(outlet_get(b.data()+152,4)),s.recovery)){nvs_close(h);return ESP_ERR_INVALID_CRC;}
+            s.recovery_known=true;
+        }else if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return e;}
         ++count;
     }
     nvs_close(h);return ESP_OK;
@@ -96,6 +107,31 @@ cJSON* row(unsigned i){
     if(s.measured){cJSON_AddNumberToObject(o,"measured_total_ml",s.truth.total_ml);if(s.truth.threshold_ml)cJSON_AddNumberToObject(o,"measured_threshold_ml",s.truth.threshold_ml);else cJSON_AddNullToObject(o,"measured_threshold_ml");}
     else {cJSON_AddNullToObject(o,"measured_total_ml");cJSON_AddNullToObject(o,"measured_threshold_ml");}
     cJSON_AddBoolToObject(o,"training_eligible",s.measured&&completed(l)&&training_eligible(measured_trial(l,s.truth)));
+    if(s.recovery_known){
+        const auto& e=s.recovery;auto* r=cJSON_AddObjectToObject(o,"recovery");
+        if(r){
+            cJSON_AddNumberToObject(r,"tau_ms",e.tau_ms);cJSON_AddNumberToObject(r,"r2_ppm",e.r2_ppm);cJSON_AddNumberToObject(r,"samples",e.samples);
+            cJSON_AddNumberToObject(r,"ambient_mc",e.ambient_mc);cJSON_AddNumberToObject(r,"start_mc",e.start_mc);cJSON_AddNumberToObject(r,"end_mc",e.end_mc);
+            ciqdiag::add_u64(r,"first_leaf_ms",e.first_leaf_ms);ciqdiag::add_u64(r,"last_leaf_ms",e.last_leaf_ms);
+            ciqdiag::add_u64(r,"first_sample_seq",e.first_sample_seq);ciqdiag::add_u64(r,"last_sample_seq",e.last_sample_seq);
+            ciqdiag::add_u64(r,"flow_start_ms",e.flow_start_ms);ciqdiag::add_u64(r,"flow_stop_ms",e.flow_stop_ms);
+            ciqdiag::add_u64(r,"flow_start_seq",e.flow_start_seq);ciqdiag::add_u64(r,"flow_stop_seq",e.flow_stop_seq);
+            ciqdiag::add_u64(r,"model_first_seq",e.model_first_seq);ciqdiag::add_u64(r,"model_last_seq",e.model_last_seq);
+            cJSON_AddNumberToObject(r,"sensor_revision",e.sensor_revision);
+        }
+        RecoveryAggregate aggregate;
+        for(unsigned j=0;j<count;++j){
+            const auto& q=sessions[j];const auto& u=q.lock.trial;
+            if(!q.recovery_known||!completed(q.lock)||u.outlet_id!=t.outlet_id||u.path!=t.path||u.config_revision!=t.config_revision||
+               u.threshold_mc!=t.threshold_mc||q.lock.origin.ieee!=l.origin.ieee||q.lock.rom!=l.rom||
+               q.recovery.sensor_revision!=e.sensor_revision||std::abs(q.recovery.ambient_mc-e.ambient_mc)>3000||
+               std::abs(q.recovery.start_mc-e.start_mc)>3000)continue;
+            aggregate.add(q.recovery.tau_ms);
+        }
+        const auto summary=aggregate.result();auto* p=cJSON_AddObjectToObject(o,"recovery_profile");
+        if(p){cJSON_AddNumberToObject(p,"count",summary.count);cJSON_AddBoolToObject(p,"valid",summary.valid);
+            if(summary.count){cJSON_AddNumberToObject(p,"median_tau_ms",summary.median_ms);cJSON_AddNumberToObject(p,"min_tau_ms",summary.min_ms);cJSON_AddNumberToObject(p,"max_tau_ms",summary.max_ms);}}
+    }else cJSON_AddNullToObject(o,"recovery");
     return o;
 }
 cJSON* error(int& status,int code,const char* message){status=code;auto* o=cJSON_CreateObject();if(o)cJSON_AddStringToObject(o,"error",message);return o;}
@@ -172,6 +208,42 @@ cJSON* calibration_request(const cJSON* body,bool truth,int& status){
     if(!completed(l))return error(status,409,"event invalidated");
     storage_error=write('l',count,bytes.data(),bytes.size());if(storage_error!=ESP_OK){storage_ok=false;return error(status,503,"prediction lock commit failed");}
     sessions[count].lock=l;status=200;return row(count++);
+}
+cJSON* recovery_request(const cJSON* body,int& status){
+    if(!mutex||!sessions)return error(status,503,"calibration unavailable");
+    Guard guard;if(!storage_ok)return error(status,503,"calibration storage locked");
+    const char* keys[]={"session_id","ambient_mc"};int32_t index=0,ambient=0;
+    if(!fields(body,keys,2)||!integer(body,"session_id",index,1,int32_t(count))||
+       !integer(body,"ambient_mc",ambient,-55000,125000))return error(status,400,"invalid recovery request");
+    auto& s=sessions[index-1];const auto& l=s.lock;const auto& t=l.trial;
+    if(s.recovery_known){if(s.recovery.ambient_mc!=ambient)return error(status,409,"recovery already locked");status=200;return row(index-1);}
+    if(!s.measured||!training_eligible(measured_trial(l,s.truth))||!completed(l))return error(status,409,"measured eligible training event required");
+    const auto info=archive_info();char boot[33],ieee[17];ciqdiag::hex(t.boot.data(),16,boot);ciqdiag::hex(l.origin.ieee.data(),8,ieee);
+    if(!info.available||std::strcmp(info.boot_id,boot))return error(status,409,"original S3 archive unavailable");
+    const auto scan=tap_thermal_scan(l.origin.ieee,l.rom,l.origin.boot,l.start_leaf_ms,l.stop_leaf_ms,t.path,double(t.threshold_mc)/1000,double(ambient)/1000);
+    if(!scan.available||!scan.complete_scan||scan.latest_leaf_ms<l.stop_leaf_ms||scan.latest_leaf_ms-l.stop_leaf_ms<thermal_cooling_window_ms||
+       scan.arrival.quality!=ThermalQuality::valid||l.arrival_leaf_ms<scan.arrival.lower_ms||l.arrival_leaf_ms>scan.arrival.upper_ms||
+       std::fabs(scan.arrival.initial_c-double(t.initial_mc)/1000)>2.0||scan.cooling.quality!=ThermalQuality::valid)
+        return error(status,409,"incomplete or incompatible thermal evidence");
+    const auto a=clock_align(boot,ieee,l.origin.boot,l.start_leaf_ms);
+    const auto b=clock_align(boot,ieee,l.origin.boot,l.stop_leaf_ms);
+    const auto end=clock_align(boot,ieee,l.origin.boot,l.stop_leaf_ms+thermal_cooling_window_ms);
+    if(a.quality!=AlignmentQuality::valid||b.quality!=AlignmentQuality::valid||end.quality!=AlignmentQuality::valid)
+        return error(status,409,"clock evidence insufficient");
+    const auto f=correlate_mains(boot,a.estimate_s3_ms,b.estimate_s3_ms,end.max_s3_ms);
+    if(f.quality!=FlowQuality::matched)return error(status,409,flow_quality(f.quality));
+    const auto& c=scan.cooling;RecoveryEvidence e;
+    CalibrationBytes lock;if(!encode_calibration(l,lock))return error(status,503,"invalid stored lock");
+    e.lock_crc=uint32_t(outlet_get(lock.data()+152,4));e.tau_ms=uint32_t(std::lround(c.tau_s*1000));e.r2_ppm=uint32_t(std::lround(c.r2*1000000));e.samples=c.count;
+    e.ambient_mc=ambient;e.start_mc=int32_t(std::lround(c.start_c*1000));e.end_mc=int32_t(std::lround(c.end_c*1000));
+    e.first_leaf_ms=c.first_ms;e.last_leaf_ms=c.last_ms;e.first_sample_seq=c.first_seq;e.last_sample_seq=c.last_seq;
+    e.flow_start_ms=f.start_ms;e.flow_stop_ms=f.stop_ms;e.flow_start_seq=f.start_seq;e.flow_stop_seq=f.stop_seq;
+    e.model_first_seq=f.first_archive_seq;e.model_last_seq=f.last_archive_seq;e.sensor_revision=f.sensor_revision;
+    RecoveryBytes bytes;if(!encode_recovery(e,bytes))return error(status,409,"invalid recovery evidence");
+    if(!completed(l))return error(status,409,"event invalidated");
+    storage_error=write('r',unsigned(index-1),bytes.data(),bytes.size());
+    if(storage_error!=ESP_OK){storage_ok=false;return error(status,503,"recovery commit failed");}
+    s.recovery=e;s.recovery_known=true;status=200;return row(index-1);
 }
 cJSON* calibration_page(unsigned after,unsigned limit){
     if(!mutex||!limit||limit>8)return nullptr;

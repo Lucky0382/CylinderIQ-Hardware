@@ -5,4 +5,5 @@ void calibration_init();
 // Caller authenticates physical commissioning session. API is research-only.
 cJSON* calibration_request(const cJSON* body,bool truth,int& status);
 cJSON* calibration_page(unsigned after,unsigned limit);
+cJSON* recovery_request(const cJSON* body,int& status);
 }

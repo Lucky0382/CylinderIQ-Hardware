@@ -82,10 +82,12 @@ ThermalScan tap_thermal_scan(const Ieee& ieee,const tapiq::SampleRom& rom,uint64
             if(r.kind!=1||r.ieee!=ieee||r.sample.boot!=leaf_boot)continue;
             const auto& b=r.sample;
             if(b.attempt_ms<start&&start-b.attempt_ms>thermal_baseline_max_ms+65535)continue;
-            if(b.attempt_ms>stop&&b.attempt_ms-stop>thermal_cooling_window_ms)continue;
+
             ThermalPoint p{b.seq,b.attempt_ms,0,false};
             for(unsigned j=0;j<b.count;++j){const auto& q=b.readings[j];if(q.rom!=rom)continue;
                 p.ms=b.attempt_ms+q.read_delta;p.c=double(q.raw16)/16.0;p.valid=b.scan_ok&&q.quality==0;break;}
+            result.latest_leaf_ms=std::max(result.latest_leaf_ms,p.ms);
+            if(p.ms>stop&&p.ms-stop>thermal_cooling_window_ms)continue;
             detector.add(p);++result.matched;
         }
         if(!intact)break;
