@@ -12,6 +12,8 @@
 #include "research/sensor_runtime.hpp"
 #include "research/commissioning.hpp"
 #include "research/ota_service.hpp"
+#include "research/diagnostics.hpp"
+#include "calculations.h"
 #include <cmath>
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
@@ -615,7 +617,56 @@ static esp_err_t handler_post_wifi_connect(httpd_req_t *req)
 }
 
 // ── Route Table ────────────────────────────────────────────────
+static void diagnostic_archive(cJSON* parent,const char* key,const ciq::ArchiveInfo& a){
+    auto* obj=cJSON_AddObjectToObject(parent,key);if(!obj)return;
+    cJSON_AddBoolToObject(obj,"available",a.available);
+    cJSON_AddStringToObject(obj,"boot_id",a.boot_id);
+    cJSON_AddNumberToObject(obj,"capacity",a.capacity);
+    cJSON_AddNumberToObject(obj,"allocated_bytes",a.allocated_bytes);
+    ciqdiag::add_u64(obj,"oldest",a.oldest);ciqdiag::add_u64(obj,"newest",a.newest);
+    ciqdiag::add_u64(obj,"overwritten",a.overwritten);ciqdiag::add_u64(obj,"dropped",a.dropped);
+}
+static esp_err_t handler_diagnostics_s3(httpd_req_t* req){
+    auto* obj=ciqdiag::snapshot("ciq-s3",true);
+    if(!obj)return send_json_response(req,503,"{}");
+    diagnostic_archive(obj,"archive",ciq::archive_info());
+    diagnostic_archive(obj,"raw",ciq::raw_archive_info());
+    auto* health=cJSON_AddObjectToObject(obj,"sensor_health");
+    if(health){
+        const auto calc=calc_get();
+        cJSON_AddBoolToObject(health,"calculation_initialized",calc.initialized);
+        cJSON_AddBoolToObject(health,"calculation_valid",calc.valid);
+        cJSON_AddBoolToObject(health,"held",calc.held);
+        cJSON_AddBoolToObject(health,"flow_known",calc.flow_known);
+        ciqdiag::add_u64(health,"sample_ms",calc.sample_ms);
+        auto registry=std::unique_ptr<ciq::SensorRegistry>(new(std::nothrow) ciq::SensorRegistry);
+        uint32_t revision=0;bool storage_ok=false,bus_ok=false;
+        const bool known=registry&&ciq::sensors_registry_snapshot(*registry,revision,storage_ok,bus_ok);
+        cJSON_AddBoolToObject(health,"registry_available",known);
+        if(known){
+            cJSON_AddNumberToObject(health,"registry_count",registry->count());
+            cJSON_AddNumberToObject(health,"registry_revision",revision);
+            cJSON_AddBoolToObject(health,"registry_storage_ok",storage_ok);
+            cJSON_AddBoolToObject(health,"bus_ok",bus_ok);
+        }
+    }
+    char* body=cJSON_PrintUnformatted(obj);cJSON_Delete(obj);
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    const auto e=send_json_response(req,body?200:503,body);free(body);return e;
+}
+static esp_err_t handler_diagnostics_c6(httpd_req_t* req){
+    char* body=nullptr;int status=503;
+    const bool received=uart_bridge_request_c6("GET","/research/diagnostics","",&status,&body);
+    // A timeout is not a stale healthy snapshot.
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    const auto e=received&&status==200&&body?send_json_response(req,200,body):
+        send_json_response(req,503,"{\"target\":\"ciq-c6\",\"available\":false,\"error\":\"diagnostic_unavailable\"}");
+    free(body);return e;
+}
+
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/diagnostics/s3", .method = HTTP_GET, .handler = handler_diagnostics_s3, .user_ctx = NULL },
+    { .uri = "/api/v1/diagnostics/c6", .method = HTTP_GET, .handler = handler_diagnostics_c6, .user_ctx = NULL },
     // Dedicated authenticated OTA routes; no generic POST forwarding.
     { .uri = "/api/v1/ota/status", .method = HTTP_GET, .handler = ciq::ota_status_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/upload", .method = HTTP_POST, .handler = ciq::ota_upload_handler, .user_ctx = NULL },
