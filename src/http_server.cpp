@@ -9,6 +9,8 @@
 #include "wifi_ap.h"
 #include "web_dashboard.h"
 #include "research/sensor_runtime.hpp"
+#include "research/commissioning.hpp"
+#include <cmath>
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
 #include "esp_timer.h"
@@ -65,6 +67,7 @@ static esp_err_t send_json_response(httpd_req_t *req, int status, const char *bo
     if      (status == 200) httpd_resp_set_status(req, "200 OK");
     else if (status == 204) httpd_resp_set_status(req, "204 No Content");
     else if (status == 400) httpd_resp_set_status(req, "400 Bad Request");
+    else if (status == 403) httpd_resp_set_status(req, "403 Forbidden");
     else if (status == 404) httpd_resp_set_status(req, "404 Not Found");
     else if (status == 409) httpd_resp_set_status(req, "409 Conflict");
     else if (status == 503) httpd_resp_set_status(req, "503 Service Unavailable");
@@ -279,6 +282,111 @@ static esp_err_t handler_raw_archive_page(httpd_req_t* req) {
     return send_archive_json(req,200,root);
 }
 
+
+
+// Bench commissioning only. A physical BOOT hold creates a fresh token
+// printed on the serial console. TLS/persistent owner credentials are pending.
+static bool commissioning_token(httpd_req_t* req,char (&token)[33]) {
+    char authorization[40]{};
+    if(httpd_req_get_hdr_value_str(req,"Authorization",authorization,sizeof(authorization))!=ESP_OK)
+        return false;
+    if(strncmp(authorization,"Bearer ",7)!=0||strlen(authorization)!=39)return false;
+    memcpy(token,authorization+7,32);token[32]=0;
+    return ciq::commissioning_authorized(token);
+}
+static esp_err_t commissioning_denied(httpd_req_t* req) {
+    return send_json_response(req,403,"{\"error\":\"commissioning token required or expired\"}");
+}
+static esp_err_t handler_commissioning_status(httpd_req_t* req) {
+    return send_json_response(req,200,ciq::commissioning_is_open()?
+        "{\"open\":true,\"mode\":\"physical_bench\"}":"{\"open\":false,\"mode\":\"physical_bench\"}");
+}
+static esp_err_t handler_commissioning_close(httpd_req_t* req) {
+    char token[33]{};
+    if(!commissioning_token(req,token))return commissioning_denied(req);
+    ciq::commissioning_close();
+    return send_json_response(req,200,"{\"ok\":true}");
+}
+static esp_err_t handler_commissioning_rescan(httpd_req_t* req) {
+    char token[33]{};
+    if(!commissioning_token(req,token))return commissioning_denied(req);
+    sensors_rescan();
+    return send_json_response(req,200,"{\"ok\":true,\"queued\":true}");
+}
+static int hex_value(char c) {
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='a'&&c<='f')return c-'a'+10;
+    if(c>='A'&&c<='F')return c-'A'+10;
+    return -1;
+}
+static bool parse_rom(const char* s,ciq::Rom& rom) {
+    if(!s||strlen(s)!=16)return false;
+    for(size_t i=0;i<8;++i) {
+        const int a=hex_value(s[2*i]),b=hex_value(s[2*i+1]);
+        if(a<0||b<0)return false;
+        rom[i]=static_cast<uint8_t>((a<<4)|b);
+    }
+    return ciq::valid_rom(rom);
+}
+static bool json_u32(cJSON* j,uint32_t& n) {
+    if(!cJSON_IsNumber(j)||!std::isfinite(j->valuedouble)||j->valuedouble<0||
+       j->valuedouble>UINT32_MAX||std::floor(j->valuedouble)!=j->valuedouble)return false;
+    n=static_cast<uint32_t>(j->valuedouble);return true;
+}
+static esp_err_t handler_sensor_assign(httpd_req_t* req) {
+    char token[33]{};
+    if(!commissioning_token(req,token))return commissioning_denied(req);
+    if(req->content_len==0||req->content_len>1024)
+        return send_json_response(req,400,"{\"error\":\"invalid body size\"}");
+    std::unique_ptr<char[]> body(new(std::nothrow) char[req->content_len+1]);
+    if(!body)return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    size_t received=0;
+    while(received<req->content_len) {
+        const int n=httpd_req_recv(req,body.get()+received,req->content_len-received);
+        if(n<=0)return send_json_response(req,400,"{\"error\":\"incomplete body\"}");
+        received+=static_cast<size_t>(n);
+    }
+    if(memchr(body.get(),0,received))return send_json_response(req,400,"{\"error\":\"embedded NUL\"}");
+    body[received]=0;
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> root(cJSON_ParseWithOpts(body.get(),nullptr,1),&cJSON_Delete);
+    if(!cJSON_IsObject(root.get()))return send_json_response(req,400,"{\"error\":\"invalid JSON object\"}");
+    const char* keys[]={"rom","role","expected_revision","name","location","enabled","logging","offset_c","interval_ms"};
+    // Reject extra or duplicate keys rather than silently interpreting ambiguous requests.
+    unsigned seen=0;
+    for(auto* j=root->child;j;j=j->next) {
+        size_t k=0;while(k<9&&(!j->string||strcmp(j->string,keys[k])!=0))++k;
+        if(k==9||(seen&(1u<<k)))return send_json_response(req,400,"{\"error\":\"unknown or duplicate field\"}");
+        seen|=1u<<k;
+    }
+    if(seen!=511)return send_json_response(req,400,"{\"error\":\"missing field\"}");
+    auto field=[&](const char* k){return cJSON_GetObjectItemCaseSensitive(root.get(),k);};
+    auto *id=field("rom"),*role=field("role"),*name=field("name"),*location=field("location"),
+         *enabled=field("enabled"),*logging=field("logging"),*offset=field("offset_c");
+    ciq::Rom rom{};uint32_t rev=0,interval=0;
+    const char* roles[]={"unassigned","hot_outlet","cylinder_inlet","mains_supply","tundish",
+        "cylinder_upper","cylinder_middle","cylinder_lower","pre_nrv","post_nrv","ambient",
+        "tap_hot","tap_cold","waste_trap","custom"};
+    unsigned ri=0;
+    if(cJSON_IsString(role))while(ri<15&&strcmp(role->valuestring,roles[ri])!=0)++ri;
+    else ri=15;
+    if(!cJSON_IsString(id)||!parse_rom(id->valuestring,rom)||ri==15||
+       !json_u32(field("expected_revision"),rev)||rev==UINT32_MAX||
+       !json_u32(field("interval_ms"),interval)||interval<1000||interval>3600000||
+       !cJSON_IsString(name)||!cJSON_IsString(location)||strlen(name->valuestring)>=32||strlen(location->valuestring)>=32||
+       !cJSON_IsBool(enabled)||!cJSON_IsBool(logging)||!cJSON_IsNumber(offset)||
+       !std::isfinite(offset->valuedouble)||std::fabs(offset->valuedouble)>10)
+        return send_json_response(req,400,"{\"error\":\"invalid sensor configuration\"}");
+    // Check expiry again after reading/parsing the body.
+    if(!ciq::commissioning_authorized(token))return commissioning_denied(req);
+    const auto err=ciq::sensors_registry_assign(rom,static_cast<ciq::Role>(ri),rev,
+        name->valuestring,location->valuestring,cJSON_IsTrue(enabled),cJSON_IsTrue(logging),
+        offset->valuedouble,interval);
+    if(err==ESP_ERR_INVALID_STATE)return send_json_response(req,409,"{\"error\":\"revision conflict or registry locked\"}");
+    if(err==ESP_ERR_INVALID_ARG)return send_json_response(req,400,"{\"error\":\"unknown ROM, role conflict or invalid interval\"}");
+    if(err!=ESP_OK)return send_json_response(req,503,"{\"error\":\"configuration save failed\"}");
+    char response[64];snprintf(response,sizeof(response),"{\"ok\":true,\"revision\":%lu}",static_cast<unsigned long>(rev+1));
+    return send_json_response(req,200,response);
+}
 
 // Research sensor inventory (LAN HTTP only, read-only).
 // Paginated to keep JSON response and heap bounded. No mutation is exposed here.
@@ -495,6 +603,10 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/raw/page", .method = HTTP_GET, .handler = handler_raw_archive_page, .user_ctx = NULL },
     { .uri = "/api/v1/archive/info", .method = HTTP_GET, .handler = handler_archive_info, .user_ctx = NULL },
     { .uri = "/api/v1/archive/page", .method = HTTP_GET, .handler = handler_archive_page, .user_ctx = NULL },
+    { .uri = "/api/v1/commissioning/status", .method = HTTP_GET, .handler = handler_commissioning_status, .user_ctx = NULL },
+    { .uri = "/api/v1/commissioning/close", .method = HTTP_POST, .handler = handler_commissioning_close, .user_ctx = NULL },
+    { .uri = "/api/v1/sensors/assign", .method = HTTP_POST, .handler = handler_sensor_assign, .user_ctx = NULL },
+    { .uri = "/api/v1/sensors/rescan", .method = HTTP_POST, .handler = handler_commissioning_rescan, .user_ctx = NULL },
     { .uri = "/api/v1/sensors", .method = HTTP_GET, .handler = handler_get_research_sensors, .user_ctx = NULL },
 
     // V2 GET routes
@@ -529,7 +641,7 @@ void http_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port      = 80;
     config.max_open_sockets = 7;
-    config.max_uri_handlers = 50;
+    config.max_uri_handlers = ROUTE_COUNT + 4;
     config.uri_match_fn     = httpd_uri_match_wildcard;
     config.stack_size       = 8192;
 
