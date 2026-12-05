@@ -58,6 +58,9 @@ bool uart_bridge_request_c6(const char *method,
 // Callers must enforce physical presence/commissioning authorization.
 bool uart_bridge_commission_c6(const char *path,const char *body,int *status,char **response);
 
+// Internal OTA transport: caller must authenticate before any mutation.
+bool uart_bridge_ota_c6(const char* method,const char* path,const char* body,int* status,char** response);
+
 #ifdef __cplusplus
 }
 #endif
