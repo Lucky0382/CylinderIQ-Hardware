@@ -12,4 +12,5 @@ esp_err_t ota_c6_upload_handler(httpd_req_t*);
 esp_err_t ota_c6_activate_handler(httpd_req_t*);
 esp_err_t ota_c6_confirm_handler(httpd_req_t*);
 esp_err_t ota_c6_discard_handler(httpd_req_t*);
+esp_err_t ota_tap_frame_handler(httpd_req_t*);
 }
