@@ -62,6 +62,7 @@ void uart_proxy_rx_task(void *arg)
     char *line = (char *)malloc(LINE_BUF_SIZE);
     configASSERT(line);
     int line_pos = 0;
+    bool discarding_frame=false;
     uint8_t rx_buf[128];
 
     uint32_t total_bytes  = 0;
@@ -86,6 +87,7 @@ void uart_proxy_rx_task(void *arg)
         for (int i = 0; i < n; i++) {
             char ch = (char)rx_buf[i];
             if (ch == '\n' || ch == '\r') {
+                if(discarding_frame){discarding_frame=false;line_pos=0;continue;}
                 if (line_pos == 0) continue;
                 line[line_pos] = '\0';
                 line_pos = 0;
@@ -142,11 +144,13 @@ void uart_proxy_rx_task(void *arg)
                 cJSON_Delete(msg);
 
             } else {
+                if(discarding_frame)continue;
                 if (line_pos < LINE_BUF_SIZE - 1) {
                     line[line_pos++] = ch;
                 } else {
                     ESP_LOGW(TAG, "RX overrun — discarding");
                     line_pos = 0;
+                discarding_frame=true;
                 }
             }
         }
