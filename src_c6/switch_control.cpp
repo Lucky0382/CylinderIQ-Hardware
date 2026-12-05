@@ -148,6 +148,14 @@ void switch_control_dispatch(const char *method,
             return;
         }
     }
+    if(strcmp(method,"GET")==0&&strcmp(path,"/research/join")==0) {
+        const auto ps=zigbee_coord_pair_state();
+        bool online=false;zigbee_coord_get_network_info(nullptr,nullptr,&online);
+        char text[128];
+        snprintf(text,sizeof(text),"{\"online\":%s,\"open\":%s,\"remaining_s\":%u}",
+            online?"true":"false",ps.open?"true":"false",unsigned(ps.remaining_s));
+        *out_body=strdup(text);*out_status=*out_body?200:503;return;
+    }
     // These exact paths are reached only through the S3's internal wired bridge.
     if(strcmp(method,"POST")==0&&(strcmp(path,"/research/join/open")==0||strcmp(path,"/research/join/close")==0)) {
         if(body&&*body){*out_status=400;*out_body=strdup("{\"error\":\"body not accepted\"}");return;}
