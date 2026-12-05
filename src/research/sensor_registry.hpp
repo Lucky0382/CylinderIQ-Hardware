@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cmath>
 #include <limits>
+#include <cstring>
 
 namespace ciq {
 using Rom = std::array<uint8_t,8>;
@@ -35,6 +36,8 @@ struct Sensor {
     uint64_t sample_ms=0;
     uint32_t interval_ms=1000, errors=0;
     Quality last_quality=Quality::awaiting_sample;
+    std::array<char,32> name{};
+    std::array<char,32> location{};
 };
 // Single owner only: callers serialize discovery, reads and config writes.
 // No implied persistence: configuration must be committed by the NVS adapter.
@@ -77,6 +80,41 @@ public:
         *this=next;
         return true;
     }
+    // Restore a configuration record without claiming the device is connected.
+    bool restore(const Rom& r, Role role, bool enabled, bool logging,
+                 double offset, uint32_t interval, const char* name, const char* location) {
+        if(!valid_rom(r) || find(r) || n_==registry_capacity ||
+           static_cast<unsigned>(role)>static_cast<unsigned>(Role::custom) || assigned(role) ||
+           !std::isfinite(offset) || std::fabs(offset)>10 || interval<1000 || interval>3600000 ||
+           !name || !location || std::strlen(name)>=32 || std::strlen(location)>=32) return false;
+        auto& s=entries_[n_++];
+        s=Sensor{};s.rom=r;s.role=role;s.enabled=enabled;s.logging=logging;
+        s.offset_c=offset;s.interval_ms=interval;s.last_quality=Quality::missing;
+        std::memcpy(s.name.data(),name,std::strlen(name)+1);
+        std::memcpy(s.location.data(),location,std::strlen(location)+1);
+        return true;
+    }
+    bool label(const Rom& r,const char* name,const char* location) {
+        Sensor* s=mutable_find(r);
+        if(!s || !name || !location || std::strlen(name)>=32 || std::strlen(location)>=32) return false;
+        s->name.fill(0);s->location.fill(0);
+        std::memcpy(s->name.data(),name,std::strlen(name));
+        std::memcpy(s->location.data(),location,std::strlen(location));
+        return true;
+    }
+    // Only remove absent, unassigned entries, by explicit commissioning action.
+    bool forget(const Rom& r) {
+        for(size_t i=0;i<n_;++i) if(entries_[i].rom==r) {
+            if(entries_[i].present || entries_[i].role!=Role::unassigned) return false;
+            for(size_t j=i+1;j<n_;++j) entries_[j-1]=entries_[j];
+            entries_[--n_]=Sensor{};
+            return true;
+        }
+        return false;
+    }
+    void invalidate_all() {
+        for(size_t i=0;i<n_;++i) {entries_[i].has_sample=false;entries_[i].last_quality=Quality::invalid;}
+    }
     bool assign(const Rom& r,Role role) {
         Sensor* s=mutable_find(r);
         if(!s || static_cast<unsigned>(role)>static_cast<unsigned>(Role::custom)) return false;
@@ -88,7 +126,7 @@ public:
     bool configure(const Rom& r,bool enabled,bool logging,double offset,uint32_t interval) {
         Sensor* s=mutable_find(r);
         if(!s || !std::isfinite(offset) || std::fabs(offset)>10 || interval<1000 || interval>3600000) return false;
-        if(s->enabled!=enabled) s->has_sample=false;
+        if(s->enabled!=enabled) {s->has_sample=false;s->last_quality=Quality::awaiting_sample;}
         s->enabled=enabled;s->logging=logging;s->offset_c=offset;s->interval_ms=interval;
         return true;
     }
