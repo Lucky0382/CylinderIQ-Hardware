@@ -85,7 +85,18 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     else cJSON_AddNullToObject(s,"sample_mono_ms");
     cJSON_AddNumberToObject(s,"sensor_revision",r->sensor_revision);
     cJSON_AddNumberToObject(s, "ha_reference_35c_litres", r->ha_reference_litres);
-    cJSON_AddNumberToObject(s, "raw_50c_litres", r->actual_usable_litres);
+    cJSON_AddNumberToObject(s, "raw_usable_litres", r->actual_usable_litres);
+    // Retain the explicit 50 C legacy field at its original threshold.
+    cJSON_AddNumberToObject(s, "raw_50c_litres", r->comparison_raw_l[4]);
+    cJSON* comparison=cJSON_AddArrayToObject(s,"usable_comparison");
+    if(comparison)for(size_t i=0;i<CIQ_COMPARISON_COUNT;++i) {
+        cJSON* item=cJSON_CreateObject();
+        if(!item)break;
+        cJSON_AddNumberToObject(item,"target_c",r->comparison_target_c[i]);
+        cJSON_AddNumberToObject(item,"raw_l",r->comparison_raw_l[i]);
+        cJSON_AddNumberToObject(item,"gated_l",r->comparison_gated_l[i]);
+        cJSON_AddItemToArray(comparison,item);
+    }
     cJSON_AddStringToObject(s, "leak_status", "not_installed");
     cJSON_AddStringToObject(s, "actuator_mode", "monitor_only");
     cJSON_AddNumberToObject(s, "flow_rate",         roundf(r->flow_rate_lpm * 10.0f) / 10.0f);
