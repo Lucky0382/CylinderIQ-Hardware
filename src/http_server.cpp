@@ -388,6 +388,43 @@ static esp_err_t handler_sensor_assign(httpd_req_t* req) {
     return send_json_response(req,200,response);
 }
 
+
+// Explicit research role transaction. UART carries no HTTP bearer token;
+// the S3 is responsible for physical-session authorization.
+static esp_err_t handler_zigbee_roles(httpd_req_t* req) {
+    int status=503;char* response=nullptr;
+    bool got=false;
+    if(req->method==HTTP_GET) {
+        got=uart_bridge_request_c6("GET","/research/roles","",&status,&response);
+    } else {
+        char token[33]{};
+        if(!commissioning_token(req,token))return commissioning_denied(req);
+        if(!req->content_len||req->content_len>512)
+            return send_json_response(req,400,"{\"error\":\"invalid body size\"}");
+        char body[513]{};
+        size_t received=0;
+        while(received<req->content_len) {
+            const int n=httpd_req_recv(req,body+received,req->content_len-received);
+            if(n<=0)return send_json_response(req,400,"{\"error\":\"incomplete body\"}");
+            received+=static_cast<size_t>(n);
+        }
+        if(memchr(body,0,received))return send_json_response(req,400,"{\"error\":\"embedded NUL\"}");
+        body[received]=0;
+        if(!ciq::commissioning_authorized(token))return commissioning_denied(req);
+        got=uart_bridge_commission_c6("/research/roles",body,&status,&response);
+    }
+    const auto result=send_json_response(req,got&&response?status:status==504?504:503,
+        got&&response?response:"{\"error\":\"coordinator response unavailable; reread roles before retrying\"}");
+    free(response);return result;
+}
+static esp_err_t handler_zigbee_join_status(httpd_req_t* req) {
+    int status=503;char* response=nullptr;
+    const bool got=uart_bridge_request_c6("GET","/research/join","",&status,&response);
+    const auto result=send_json_response(req,got&&response?status:503,
+        got&&response?response:"{\"error\":\"coordinator response unavailable\"}");
+    free(response);return result;
+}
+
 // Research sensor inventory (LAN HTTP only, read-only).
 // Paginated to keep JSON response and heap bounded. No mutation is exposed here.
 static esp_err_t handler_get_research_sensors(httpd_req_t* req) {
@@ -609,6 +646,9 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/raw/page", .method = HTTP_GET, .handler = handler_raw_archive_page, .user_ctx = NULL },
     { .uri = "/api/v1/archive/info", .method = HTTP_GET, .handler = handler_archive_info, .user_ctx = NULL },
     { .uri = "/api/v1/archive/page", .method = HTTP_GET, .handler = handler_archive_page, .user_ctx = NULL },
+    { .uri = "/api/v1/zigbee/roles", .method = HTTP_GET, .handler = handler_zigbee_roles, .user_ctx = NULL },
+    { .uri = "/api/v1/zigbee/roles", .method = HTTP_POST, .handler = handler_zigbee_roles, .user_ctx = NULL },
+    { .uri = "/api/v1/zigbee/join", .method = HTTP_GET, .handler = handler_zigbee_join_status, .user_ctx = NULL },
     { .uri = "/api/v1/commissioning/status", .method = HTTP_GET, .handler = handler_commissioning_status, .user_ctx = NULL },
     { .uri = "/api/v1/commissioning/close", .method = HTTP_POST, .handler = handler_commissioning_close, .user_ctx = NULL },
     { .uri = "/api/v1/sensors/assign", .method = HTTP_POST, .handler = handler_sensor_assign, .user_ctx = NULL },
