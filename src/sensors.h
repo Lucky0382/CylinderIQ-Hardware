@@ -6,34 +6,13 @@
 extern "C" {
 #endif
 
-// ──────────────────────────────────────────────────────────────
-// CylinderIQ Hub V2 — Sensor module (ESP32-S3)
-//
-// Reads 4x DS18B20 on OneWire bus (GPIO7, open-drain, 4.7kΩ pullup).
-// ROM addresses are auto-discovered at boot via OneWire Search ROM,
-// then assigned to roles by temperature ranking:
-//   Hottest  → hot_outlet     (hot water pipe from cylinder top)
-//   2nd      → tundish        (PRV discharge pipe, room ambient)
-//   3rd      → cylinder_inlet (post-NRV, slightly warmed)
-//   Coldest  → mains_supply   (incoming ground water)
-// Mapping is persisted in NVS and survives reboots.
-//
-// Leak detection rope on GPIO6 (internal pullup — HIGH=dry, LOW=wet).
-//
-// Public API:
-//   sensors_init()       — call once from app_main before starting task
-//   sensors_task()       — FreeRTOS task, pass NULL, never returns
-//   sensors_get()        — thread-safe copy of latest readings
-//   sensors_get_map()    — current ROM-to-role mapping status
-//   sensors_rescan()     — force re-discovery on next task iteration
-//   sensors_swap_roles() — swap two role assignments and save to NVS
-// ──────────────────────────────────────────────────────────────
+// Research Edition: ROM registry owns assignments; no automatic role sorting.
 
 #define DEFAULT_SENSORS_GPIO    GPIO_NUM_7   // Default to GPIO 7 per hardware wiring
 #define DEFAULT_LEAK_GPIO       GPIO_NUM_6   // Default leak rope to GPIO 6
 
 #define SENSOR_COUNT        4
-#define MAX_BUS_SENSORS     8   // Max sensors tracked during discovery
+#define MAX_BUS_SENSORS     32
 
 #define SENSOR_IDX_HOT_OUTLET       0
 #define SENSOR_IDX_CYLINDER_INLET   1
@@ -46,16 +25,16 @@ typedef struct {
     float mains_supply;     // degrees C
     float tundish;          // degrees C — PRV discharge pipe temperature
     bool  leak_wet;         // true = leak detected (rope conducting)
-    bool  valid;            // false until first successful read
+    bool  valid;            // all three required role samples currently fresh
 } sensor_readings_t;
 
 // Auto-discovery mapping status (returned by sensors_get_map)
 typedef struct {
-    bool    mapped;                             // true if all 4 roles assigned
+    bool    mapped;                             // true if three required roles assigned
     int     bus_count;                          // sensors discovered on bus
     bool    from_nvs;                           // mapping was loaded from NVS
     int     active_gpio;                        // GPIO pin used for OneWire bus
-    int     leak_gpio;                          // GPIO pin used for leak rope
+    int     leak_gpio;                          // -1 when not installed
     uint8_t roms[SENSOR_COUNT][8];              // ROM per role (indexed by SENSOR_IDX_*)
     float   temps[SENSOR_COUNT];                // last temperature per role
     bool    present[SENSOR_COUNT];              // sensor responding on bus
