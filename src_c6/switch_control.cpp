@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include "cJSON.h"
 #include "esp_log.h"
+#include <cmath>
 
 static const char *TAG = "switch_ctrl";
 
@@ -115,6 +116,47 @@ void switch_control_dispatch(const char *method,
         }
         *out_body=cJSON_PrintUnformatted(root);cJSON_Delete(root);
         *out_status=*out_body?200:503;return;
+    }
+
+    // One IEEE device per page, keeping escaped UART response bounded.
+    if(strcmp(method,"GET")==0&&strncmp(path,"/metering/",10)==0) {
+        const char* p=path+10;unsigned index=0;
+        if(!*p){*out_status=400;*out_body=strdup("{\"error\":\"invalid index\"}");return;}
+        for(;*p;++p) {
+            if(*p<'0'||*p>'9'||index>31){*out_status=400;*out_body=strdup("{\"error\":\"invalid index\"}");return;}
+            index=index*10+unsigned(*p-'0');
+        }
+        if(index>31){*out_status=400;*out_body=strdup("{\"error\":\"invalid index\"}");return;}
+        zb_metering_t meter{};unsigned total=0;
+        if(!zigbee_coord_metering(index,&meter,&total)) {
+            *out_status=404;*out_body=strdup("{\"error\":\"device not discovered\"}");return;
+        }
+        cJSON* root=cJSON_CreateObject();
+        if(!root){*out_status=503;return;}
+        char ieee[17],stamp[24];
+        for(unsigned i=0;i<8;++i)snprintf(ieee+i*2,3,"%02X",unsigned(meter.ieee[7-i]));
+        snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(meter.now_ms));
+        bool ok=cJSON_AddNumberToObject(root,"v",1)&&
+            cJSON_AddNumberToObject(root,"index",index)&&cJSON_AddNumberToObject(root,"total",total)&&
+            cJSON_AddStringToObject(root,"ieee",ieee)&&cJSON_AddBoolToObject(root,"address_known",meter.address_known)&&
+            cJSON_AddBoolToObject(root,"model_verified",meter.model_verified)&&
+            cJSON_AddStringToObject(root,"manufacturer",meter.manufacturer)&&cJSON_AddStringToObject(root,"model",meter.model)&&
+            cJSON_AddStringToObject(root,"clock","c6_monotonic_ms")&&cJSON_AddStringToObject(root,"now_ms",stamp);
+        const char* names[]={"relay","voltage_v","current_a","power_w","energy_kwh"};
+        for(unsigned i=0;ok&&i<5;++i) {
+            const auto& field=meter.fields[i];
+            auto* o=cJSON_AddObjectToObject(root,names[i]);if(!o){ok=false;break;}
+            char raw[24];snprintf(raw,sizeof(raw),"%lld",static_cast<long long>(field.raw));
+            snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(field.sample_ms));
+            ok=cJSON_AddBoolToObject(o,"raw_known",field.known)&&
+               (field.known?cJSON_AddStringToObject(o,"raw",raw):cJSON_AddNullToObject(o,"raw"))&&
+               (field.known?cJSON_AddStringToObject(o,"sample_ms",stamp):cJSON_AddNullToObject(o,"sample_ms"))&&
+               cJSON_AddNumberToObject(o,"multiplier",field.multiplier)&&cJSON_AddNumberToObject(o,"divisor",field.divisor);
+            if(ok)ok=std::isfinite(field.value)?
+                cJSON_AddNumberToObject(o,"value",field.value)!=nullptr:cJSON_AddNullToObject(o,"value")!=nullptr;
+        }
+        if(ok)*out_body=cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);*out_status=*out_body?200:503;return;
     }
 
     // GET /switches
