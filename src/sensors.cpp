@@ -1,99 +1,39 @@
-// CylinderIQ Hub V2 — sensors.cpp (ESP32-S3)
-// DS18B20 OneWire driver with automatic ROM discovery and
-// temperature-based role auto-mapping.
-//
-// Auto-mapping algorithm (on first boot or forced re-scan):
-//   1. Scan OneWire bus using Search ROM command (0xF0)
-//   2. Broadcast Convert T, wait 750 ms for 12-bit conversion
-//   3. Read temperature from each discovered sensor
-//   4. Sort by temperature descending and assign roles:
-//      [0] Hottest  → hot_outlet     (hot pipe from cylinder top)
-//      [1] 2nd      → tundish        (PRV discharge, room ambient ~20-25°C)
-//      [2] 3rd      → cylinder_inlet (post-NRV, slightly warmed by cylinder)
-//      [3] Coldest  → mains_supply   (incoming ground water ~10-18°C)
-//   5. Persist mapping to NVS — survives reboots without re-scanning
-//   6. On subsequent boots, load mapping from NVS directly
-//
-// If auto-mapping assigns roles incorrectly, use sensors_swap_roles()
-// via POST /api/sensor_swap to swap two roles and re-save to NVS.
-
+// Research Edition: single OneWire owner, explicit ROM commissioning.
+// Existing low-level bit-bang and Search ROM primitives retained.
 #include "sensors.h"
 #include "nvs_store.h"
-
+#include "research/sensor_registry.hpp"
+#include "research/registry_store.hpp"
 #include "driver/gpio.h"
-#include "driver/rtc_io.h"
-#include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "rom/ets_sys.h"   // ets_delay_us()
-#include <string.h>
+#include "rom/ets_sys.h"
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <cstdio>
 
-static const char *TAG = "sensors";
-static adc_oneshot_unit_handle_t s_adc1_handle = NULL;
-
-// Role names for logging
-static const char *ROLE_NAMES[SENSOR_COUNT] = {
-    "hot_outlet",
-    "cylinder_inlet",
-    "mains_supply",
-    "tundish",
-};
-
-// ──────────────────────────────────────────────────────────────
-// Active ROM addresses — populated by auto-discovery or NVS load.
-// Indexed by role (SENSOR_IDX_*).
-// ──────────────────────────────────────────────────────────────
-static uint8_t s_roms[SENSOR_COUNT][8];
-static bool    s_mapped = false;
-static bool    s_from_nvs = false;
-static int     s_bus_count = 0;
-static volatile bool s_rescan_requested = false;
-
-// Dynamic GPIO pins (persisted in NVS)
-static gpio_num_t s_sensors_gpio = DEFAULT_SENSORS_GPIO; // GPIO 7 default
-static gpio_num_t s_leak_gpio    = DEFAULT_LEAK_GPIO;    // GPIO 6 default
-
-// Candidate pins to scan if sensors are not found on the default pin.
-// IMPORTANT: GPIO_NUM_6 is EXCLUDED — it is the leak rope ADC input.
-// Scanning it as OneWire (open-drain output) trashes the ADC pad config
-// and causes adc_oneshot_read() to return 0 permanently.
-static const gpio_num_t CANDIDATE_PINS[] = {
-    GPIO_NUM_7,
-    GPIO_NUM_8,
-    GPIO_NUM_1,
-    GPIO_NUM_2,
-    GPIO_NUM_3,
-    GPIO_NUM_9,
-    GPIO_NUM_10,
-    GPIO_NUM_11,
-    GPIO_NUM_12,
-    GPIO_NUM_14,
-};
-
-// GPIO13 belongs exclusively to the research mains-flow input.
-// Never permit OneWire to claim the UART, USB or existing button pins.
-bool sensors_gpio_allowed(int pin)
-{
-    for (const auto candidate : CANDIDATE_PINS)
-        if (static_cast<int>(candidate) == pin) return true;
-    return false;
+static const char* TAG="sensors";
+static gpio_num_t s_sensors_gpio=GPIO_NUM_7;
+static SemaphoreHandle_t s_mutex=nullptr;
+static ciq::SensorRegistry s_registry;
+static uint32_t s_revision=0;
+static bool s_storage_ok=false,s_from_nvs=false,s_bus_ok=false;
+static int s_bus_count=0;
+static std::atomic<bool> s_rescan_requested{true};
+static constexpr uint64_t required_max_age_ms=3000;
+static constexpr ciq::Role legacy_roles[]={ciq::Role::hot_outlet,ciq::Role::cylinder_inlet,
+    ciq::Role::mains_supply,ciq::Role::tundish};
+static uint64_t now_ms(){return static_cast<uint64_t>(esp_timer_get_time()/1000);}
+bool sensors_gpio_allowed(int pin) {
+    switch(pin){case 1:case 2:case 3:case 7:case 8:case 9:case 10:case 11:case 12:case 14:return true;default:return false;}
 }
-
-// Per-role live state
-static float s_role_temps[SENSOR_COUNT] = {0};
-static bool  s_role_present[SENSOR_COUNT] = {false};
-
-// ──────────────────────────────────────────────────────────────
-// Shared sensor readings — protected by mutex
-// ──────────────────────────────────────────────────────────────
-static sensor_readings_t s_readings = {0.0f, 0.0f, 0.0f, 0.0f, false, false};
-static SemaphoreHandle_t s_mutex;
-
-// ──────────────────────────────────────────────────────────────
-// OneWire — GPIO open-drain bit-bang
-// ──────────────────────────────────────────────────────────────
 
 static portMUX_TYPE s_ow_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -120,56 +60,6 @@ static void configure_ow_pin(gpio_num_t pin)
     s_sensors_gpio = pin;
     ow_release();
     ets_delay_us(100);
-}
-
-static void configure_leak_pin(gpio_num_t pin)
-{
-    gpio_config_t leak_cfg = {
-        .pin_bit_mask = (1ULL << pin),
-        .mode         = GPIO_MODE_INPUT,
-        .pull_up_en   = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type    = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&leak_cfg);
-    s_leak_gpio = pin;
-
-    // Initialize ADC1 for analog leak detection (domestic tap water sensitivity)
-    if (!s_adc1_handle) {
-        adc_oneshot_unit_init_cfg_t init_config = {
-            .unit_id = ADC_UNIT_1,
-            .ulp_mode = ADC_ULP_MODE_DISABLE,
-        };
-        esp_err_t err = adc_oneshot_new_unit(&init_config, &s_adc1_handle);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "adc_oneshot_new_unit failed: %d", err);
-        }
-    }
-
-    if (s_adc1_handle) {
-        adc_channel_t chan = (pin == GPIO_NUM_7) ? ADC_CHANNEL_6 : ADC_CHANNEL_5;
-        adc_oneshot_chan_cfg_t chan_config = {
-            .atten = ADC_ATTEN_DB_12,
-            .bitwidth = ADC_BITWIDTH_DEFAULT,
-        };
-        esp_err_t err = adc_oneshot_config_channel(s_adc1_handle, chan, &chan_config);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "Configured Leak ADC on GPIO %d (ADC1 channel %d)", (int)pin, (int)chan);
-        } else {
-            ESP_LOGW(TAG, "adc_oneshot_config_channel failed: %d", err);
-        }
-
-        // CRITICAL: ESP-IDF's s_adc_io_init calls rtc_gpio_init and rtc_gpio_pullup_dis.
-        // On ESP32-S3, analog pads are routed to RTC_IO, so we MUST enable the RTC pull-up
-        // via rtc_gpio_pullup_en so the pad sits firmly at 3.3V (ADC ~4000-4095) when dry.
-        rtc_gpio_init(pin);
-        rtc_gpio_set_direction(pin, RTC_GPIO_MODE_INPUT_ONLY);
-        rtc_gpio_pulldown_dis(pin);
-        rtc_gpio_pullup_en(pin);
-    }
-
-    gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY);
-    gpio_pullup_en(pin);
 }
 
 // Reset pulse. Returns true if at least one device pulls the presence pulse.
@@ -424,506 +314,154 @@ static bool ds18b20_read_temp(const uint8_t *rom, float *temp_c)
     return true;
 }
 
-// ──────────────────────────────────────────────────────────────
-// Auto-Discovery & Temperature-Based Role Mapping
-// ──────────────────────────────────────────────────────────────
 
-// Discover all DS18B20 sensors on the bus. Returns count found.
-static int discover_all_roms(uint8_t roms[][8], int max_count)
-{
-    ESP_LOGI(TAG, "═══════════════════════════════════════════════════");
-    ESP_LOGI(TAG, "  OneWire ROM Discovery — scanning bus on GPIO%d", (int)s_sensors_gpio);
-    ESP_LOGI(TAG, "═══════════════════════════════════════════════════");
 
-    int count = 0;
-    uint8_t rom[8];
-
-    bool found = ow_search_first(rom);
-    while (found && count < max_count) {
-        memcpy(roms[count], rom, 8);
-        ESP_LOGI(TAG, "  Found sensor %d: ROM=%s", count, rom_to_str(rom));
-        count++;
-        found = ow_search_next(rom);
+// A partial, corrupt or overflowing scan is not a new authoritative registry.
+static bool scan_bus() {
+    ciq::Rom ids[ciq::registry_capacity]{};
+    size_t count=0;
+    uint8_t raw[8];
+    bool found=ow_search_first(raw);
+    while(found && count<ciq::registry_capacity) {
+        std::memcpy(ids[count++].data(),raw,8);
+        if(s_search_last_device)break;
+        found=ow_search_next(raw);
     }
-
-    if (count == 0) {
-        ESP_LOGE(TAG, "  *** NO DS18B20 SENSORS FOUND ON GPIO%d ***", (int)s_sensors_gpio);
-        ESP_LOGE(TAG, "  Check wiring: GPIO%d → DS18B20 data, 4.7kΩ pullup to 3.3V", (int)s_sensors_gpio);
-    } else {
-        ESP_LOGI(TAG, "  Total sensors found: %d", count);
-    }
-
-    return count;
+    const bool complete=found && s_search_last_device;
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    s_bus_ok=complete && s_registry.discover(ids,count);
+    s_bus_count=s_bus_ok?static_cast<int>(count):0;
+    if(!s_bus_ok)s_registry.invalidate_all();
+    const bool ok=s_bus_ok;
+    xSemaphoreGive(s_mutex);
+    if(!ok)ESP_LOGW(TAG,"Bus scan incomplete/unavailable; retained assignments");
+    return ok;
 }
 
-// Verify that a ROM address is physically present on the bus
-static bool verify_rom_present(const uint8_t *rom)
-{
-    if (!ow_reset()) return false;
-    ow_write_byte(CMD_MATCH_ROM);
-    for (int i = 0; i < 8; i++) {
-        ow_write_byte(rom[i]);
-    }
-    // Try to read scratchpad — if it responds, it's present
-    ow_write_byte(CMD_READ_SCRATCHPAD);
-    uint8_t sp[9];
-    for (int i = 0; i < 9; i++) {
-        sp[i] = ow_read_byte();
-    }
-    return (ds18b20_crc8(sp, 8) == sp[8]);
+void sensors_init(void) {
+    s_mutex=xSemaphoreCreateMutex();configASSERT(s_mutex);
+    const auto result=ciq::registry_load(s_registry,s_revision);
+    s_storage_ok=result==ESP_OK||result==ESP_ERR_NVS_NOT_FOUND;
+    s_from_nvs=result==ESP_OK;
+    if(!s_storage_ok)ESP_LOGE(TAG,"Registry restore failed: %s; commissioning writes locked",esp_err_to_name(result));
+    int pin=nvs_get_ow_gpio();
+    if(!sensors_gpio_allowed(pin))pin=7;
+    configure_ow_pin(static_cast<gpio_num_t>(pin));
+    // No auto-probing of other GPIOs, no import of temperature-ranked roles,
+    // and no leak ADC initialization during this research installation.
 }
 
-// Sort helper struct
-typedef struct {
-    int     idx;    // Original index in discovery array
-    float   temp;   // Temperature reading
-} temp_sort_t;
-
-// Auto-map discovered sensors to roles by temperature ranking.
-// Sorts descending: hottest → hot_outlet, coldest → mains_supply.
-static bool auto_map_by_temperature(uint8_t disc_roms[][8], int disc_count)
-{
-    if (disc_count < SENSOR_COUNT) {
-        ESP_LOGW(TAG, "Only %d sensors found, need %d — partial mapping", disc_count, SENSOR_COUNT);
-    }
-
-    int map_count = (disc_count < SENSOR_COUNT) ? disc_count : SENSOR_COUNT;
-
-    // ── 1. Broadcast Convert T ──────────────────────────────
-    ESP_LOGI(TAG, "  Reading temperatures for auto-mapping...");
-    if (!ds18b20_start_all_conversions()) {
-        ESP_LOGE(TAG, "  Failed to start conversion");
-        return false;
-    }
-    vTaskDelay(pdMS_TO_TICKS(800));  // 750ms for 12-bit + margin
-
-    // ── 2. Read each discovered sensor ──────────────────────
-    temp_sort_t sorted[MAX_BUS_SENSORS];
-    int valid_count = 0;
-
-    for (int i = 0; i < disc_count && i < MAX_BUS_SENSORS; i++) {
-        float temp = 0.0f;
-        bool ok = ds18b20_read_temp(disc_roms[i], &temp);
-        if (ok) {
-            sorted[valid_count].idx  = i;
-            sorted[valid_count].temp = temp;
-            valid_count++;
-            ESP_LOGI(TAG, "  Sensor %d: ROM=%s  Temp=%.2f°C",
-                     i, rom_to_str(disc_roms[i]), temp);
-        } else {
-            ESP_LOGW(TAG, "  Sensor %d: ROM=%s  Temp=READ FAILED (skipping)",
-                     i, rom_to_str(disc_roms[i]));
-        }
-    }
-
-    if (valid_count < SENSOR_COUNT) {
-        // Second attempt — some sensors may need another conversion
-        ESP_LOGW(TAG, "  Only %d valid reads, retrying...", valid_count);
-        if (ds18b20_start_all_conversions()) {
-            vTaskDelay(pdMS_TO_TICKS(800));
-            valid_count = 0;
-            for (int i = 0; i < disc_count && i < MAX_BUS_SENSORS; i++) {
-                float temp = 0.0f;
-                bool ok = ds18b20_read_temp(disc_roms[i], &temp);
-                if (ok) {
-                    sorted[valid_count].idx  = i;
-                    sorted[valid_count].temp = temp;
-                    valid_count++;
-                    ESP_LOGI(TAG, "  Sensor %d (retry): ROM=%s  Temp=%.2f°C",
-                             i, rom_to_str(disc_roms[i]), temp);
-                }
-            }
-        }
-    }
-
-    if (valid_count < 1) {
-        ESP_LOGE(TAG, "  No valid temperature readings — cannot auto-map");
-        return false;
-    }
-
-    // ── 3. Sort by temperature descending (bubble sort, ≤8 items) ──
-    for (int i = 0; i < valid_count - 1; i++) {
-        for (int j = 0; j < valid_count - i - 1; j++) {
-            if (sorted[j].temp < sorted[j + 1].temp) {
-                temp_sort_t tmp = sorted[j];
-                sorted[j] = sorted[j + 1];
-                sorted[j + 1] = tmp;
-            }
-        }
-    }
-
-    // ── 4. Assign roles ─────────────────────────────────────
-    // Descending order: hot_outlet (hottest), cylinder_inlet (2nd), tundish (ambient ~20C), mains_supply (coldest)
-    const int role_order[SENSOR_COUNT] = {
-        SENSOR_IDX_HOT_OUTLET,      // Hottest
-        SENSOR_IDX_CYLINDER_INLET,  // 2nd (warmed by cylinder conduction)
-        SENSOR_IDX_TUNDISH,         // 3rd (ambient discharge pipe ~20-22°C)
-        SENSOR_IDX_MAINS_SUPPLY,    // Coldest (ground water)
-    };
-
-    ESP_LOGI(TAG, "");
-    ESP_LOGI(TAG, "═══════════════════════════════════════════════════");
-    ESP_LOGI(TAG, "  AUTO-MAPPED SENSOR ROLES (by temperature)");
-    ESP_LOGI(TAG, "═══════════════════════════════════════════════════");
-
-    memset(s_roms, 0xFF, sizeof(s_roms));  // Clear all
-    bool all_mapped = true;
-
-    for (int rank = 0; rank < SENSOR_COUNT; rank++) {
-        if (rank < valid_count) {
-            int disc_idx = sorted[rank].idx;
-            int role     = role_order[rank];
-            memcpy(s_roms[role], disc_roms[disc_idx], 8);
-            s_role_temps[role]   = sorted[rank].temp;
-            s_role_present[role] = true;
-
-            const char *label;
-            switch (rank) {
-                case 0: label = "HOTTEST";  break;
-                case 1: label = "2nd";      break;
-                case 2: label = "3rd";      break;
-                case 3: label = "COLDEST";  break;
-                default: label = "";        break;
-            }
-            ESP_LOGI(TAG, "  %-16s → ROM=%s  %.2f°C  (%s)",
-                     ROLE_NAMES[role], rom_to_str(s_roms[role]),
-                     sorted[rank].temp, label);
-        } else {
-            int role = role_order[rank];
-            s_role_present[role] = false;
-            all_mapped = false;
-            ESP_LOGW(TAG, "  %-16s → NOT MAPPED (insufficient sensors)", ROLE_NAMES[role]);
-        }
-    }
-
-    // Warn if middle two are very close (mapping might be ambiguous)
-    if (valid_count >= 4) {
-        float diff_middle = sorted[1].temp - sorted[2].temp;
-        if (diff_middle < 1.5f && diff_middle > -1.5f) {
-            ESP_LOGW(TAG, "");
-            ESP_LOGW(TAG, "  ⚠ tundish and cylinder_inlet are very close (%.1f°C apart)", diff_middle);
-            ESP_LOGW(TAG, "  ⚠ If wrong, use POST /api/sensor_swap {\"a\":1,\"b\":3} to swap them");
-        }
-    }
-
-    ESP_LOGI(TAG, "═══════════════════════════════════════════════════");
-
-    return all_mapped;
-}
-
-// Main discovery + mapping entry point
-static void discover_and_map(void)
-{
-    // ── Try loading from NVS first ──────────────────────────
-    if (nvs_get_sensor_roms(s_roms)) {
-        ESP_LOGI(TAG, "Loaded sensor ROMs from NVS — verifying on bus...");
-
-        // Verify all 4 stored ROMs are present
-        bool all_present = true;
-        for (int i = 0; i < SENSOR_COUNT; i++) {
-            bool present = verify_rom_present(s_roms[i]);
-            s_role_present[i] = present;
-            if (present) {
-                ESP_LOGI(TAG, "  %-16s ROM=%s  PRESENT ✓", ROLE_NAMES[i], rom_to_str(s_roms[i]));
-            } else {
-                ESP_LOGW(TAG, "  %-16s ROM=%s  MISSING ✗", ROLE_NAMES[i], rom_to_str(s_roms[i]));
-                all_present = false;
-            }
-        }
-
-        if (all_present) {
-            ESP_LOGI(TAG, "All 4 sensors verified from NVS — using stored mapping");
-
-            s_mapped = true;
-            s_from_nvs = true;
-            s_bus_count = SENSOR_COUNT;
-            return;
-        }
-
-        ESP_LOGW(TAG, "Some NVS sensors missing — running fresh discovery");
-        nvs_clear_sensor_roms();
-    } else {
-        ESP_LOGI(TAG, "No sensor ROM mapping in NVS — running first-time discovery");
-    }
-
-    // ── Discover all sensors on the bus ──────────────────────
-    uint8_t disc_roms[MAX_BUS_SENSORS][8];
-    int disc_count = discover_all_roms(disc_roms, MAX_BUS_SENSORS);
-
-    // If no sensors found on current pin, probe all candidate pins!
-    if (disc_count == 0) {
-        ESP_LOGW(TAG, "No sensors on GPIO%d — probing candidate pins for DS18B20...", (int)s_sensors_gpio);
-
-        for (size_t i = 0; i < sizeof(CANDIDATE_PINS)/sizeof(CANDIDATE_PINS[0]); i++) {
-            gpio_num_t cand = CANDIDATE_PINS[i];
-            if (cand == s_sensors_gpio) continue;
-
-            ESP_LOGI(TAG, "Probing GPIO%d for OneWire...", (int)cand);
-            configure_ow_pin(cand);
-            vTaskDelay(pdMS_TO_TICKS(15));
-
-            if (!ow_reset()) {
-                continue;
-            }
-
-            // Presence pulse detected! Try discovering ROMs
-            disc_count = discover_all_roms(disc_roms, MAX_BUS_SENSORS);
-            if (disc_count > 0) {
-                ESP_LOGI(TAG, "🎯 FOUND %d DS18B20 SENSORS ON GPIO%d! Auto-configuring OneWire=GPIO%d",
-                         disc_count, (int)cand, (int)cand);
-                s_sensors_gpio = cand;
-                s_leak_gpio = (s_sensors_gpio == GPIO_NUM_7) ? GPIO_NUM_6 : GPIO_NUM_7;
-                configure_leak_pin(s_leak_gpio);
-                nvs_set_ow_gpio((int32_t)s_sensors_gpio);
-                break;
-            }
-        }
-    }
-
-    // Always re-initialise the leak pin after any candidate pin scan —
-    // ensures the ADC pad config is restored even if adjacent GPIOs were touched.
-    configure_leak_pin(s_leak_gpio);
-
-    s_bus_count = disc_count;
-
-    if (disc_count == 0) {
-        ESP_LOGE(TAG, "No sensors found on any probed pin — will retry next cycle");
-        s_mapped = false;
-        return;
-    }
-
-    // ── Auto-map by temperature ─────────────────────────────
-    s_mapped = auto_map_by_temperature(disc_roms, disc_count);
-    s_from_nvs = false;
-
-    if (s_mapped) {
-        // Save to NVS for persistence
-        nvs_set_sensor_roms(s_roms);
-        ESP_LOGI(TAG, "Sensor mapping saved to NVS ✓");
-    }
-}
-
-// ──────────────────────────────────────────────────────────────
-// Public API
-// ──────────────────────────────────────────────────────────────
-
-void sensors_init(void)
-{
-    s_mutex = xSemaphoreCreateMutex();
-    configASSERT(s_mutex);
-
-    // Load stored OneWire GPIO from NVS (defaults to GPIO 7 per user hardware)
-    int32_t saved_pin = nvs_get_ow_gpio();
-    if (!sensors_gpio_allowed(saved_pin)) {
-        ESP_LOGW(TAG, "Stored OneWire GPIO is reserved or unsupported; using default GPIO7");
-        saved_pin = DEFAULT_SENSORS_GPIO;
-    }
-    s_sensors_gpio = (gpio_num_t)saved_pin;
-    s_leak_gpio    = (s_sensors_gpio == GPIO_NUM_7) ? GPIO_NUM_6 : GPIO_NUM_7;
-
-    configure_ow_pin(s_sensors_gpio);
-    configure_leak_pin(s_leak_gpio);
-
-    int idle_level = gpio_get_level(s_sensors_gpio);
-
-    // Initialise ROM array to 0xFF (unmapped)
-    memset(s_roms, 0xFF, sizeof(s_roms));
-
-    ESP_LOGI(TAG, "OneWire GPIO%d initialised (open-drain, internal pullup ENABLED) — Idle line: %s",
-             (int)s_sensors_gpio, idle_level ? "HIGH (3.3V) ✓" : "LOW (0V — STUCK OR SHORTED) ✗");
-    ESP_LOGI(TAG, "Leak rope GPIO%d initialised (input, pullup)", (int)s_leak_gpio);
-}
-
-void sensors_task(void *arg)
-{
-    (void)arg;
-    ESP_LOGI(TAG, "Sensor task started");
-
-    // ── Initial discovery + mapping ─────────────────────────
-    // Give the bus a moment to settle after power-on
+void sensors_task(void*) {
     vTaskDelay(pdMS_TO_TICKS(500));
-    discover_and_map();
-
-    // ── Main read loop ──────────────────────────────────────
-    for (;;) {
-        // Check for re-scan request
-        if (s_rescan_requested) {
-            s_rescan_requested = false;
-            ESP_LOGI(TAG, "Re-scan requested — running discovery...");
-            nvs_clear_sensor_roms();
-            s_mapped = false;
-            discover_and_map();
+    uint64_t last_scan=0;
+    for(;;) {
+        const uint64_t cycle=now_ms();
+        if(s_rescan_requested.exchange(false)||cycle-last_scan>=30000) {
+            scan_bus();last_scan=now_ms();
         }
-
-        // If not mapped yet, keep trying
-        if (!s_mapped) {
-            vTaskDelay(pdMS_TO_TICKS(3000));
-            discover_and_map();
-            continue;
-        }
-
-        // ── 1. Broadcast Convert T ──────────────────────────
-        if (!ds18b20_start_all_conversions()) {
-            ESP_LOGE(TAG, "Bus error — no devices responding");
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            continue;
-        }
-
-        // ── 2. Wait 750 ms for 12-bit conversion ─────────────
-        vTaskDelay(pdMS_TO_TICKS(750));
-
-        // ── 3. Read each sensor by its mapped ROM address ────
-        float temps[SENSOR_COUNT];
-        bool  ok[SENSOR_COUNT];
-
-        for (int i = 0; i < SENSOR_COUNT; i++) {
-            // Skip unmapped roles
-            if (s_roms[i][0] == 0xFF) {
-                ok[i] = false;
-                continue;
-            }
-            ok[i] = ds18b20_read_temp(s_roms[i], &temps[i]);
-            if (ok[i]) {
-                ESP_LOGD(TAG, "%-20s = %.2f °C", ROLE_NAMES[i], temps[i]);
-            } else {
-                ESP_LOGW(TAG, "%-20s = READ FAILED", ROLE_NAMES[i]);
-            }
-        }
-
-        // ── 4. Read leak rope (analog dip for tap/salt water, digital fallback) ────
-        static int s_leak_hold = 0;
-        int raw_adc = 4095;
-        if (s_adc1_handle) {
-            adc_channel_t chan = (s_leak_gpio == GPIO_NUM_7) ? ADC_CHANNEL_6 : ADC_CHANNEL_5;
-            adc_oneshot_read(s_adc1_handle, chan, &raw_adc);
-            // Ensure internal pullup stays firmly active after ADC conversions
-            rtc_gpio_pullup_en(s_leak_gpio);
-            gpio_set_pull_mode(s_leak_gpio, GPIO_PULLUP_ONLY);
-            gpio_pullup_en(s_leak_gpio);
-        }
-        int digital_lvl = gpio_get_level(s_leak_gpio);
-
-        // Dry/disconnected with pullup: ~3900-4095 (3.3V).
-        // Salt water or hard short: 0-300 (0V).
-        // Tap water (50k-150k ohm) with 45k internal pullup: ~1500-2800 (~1.2-2.3V).
-        // When ADC is enabled, digital_lvl returns 0 (digital buffer disabled), so rely on raw_adc < 3200.
-        bool raw_wet = s_adc1_handle ? (raw_adc < 3200) : (digital_lvl == 0);
-        if (raw_wet) {
-            s_leak_hold = 2; // Hold wet state for 2 cycles (~2 seconds)
-            ESP_LOGW(TAG, "LEAK DETECTED — rope GPIO%d (adc=%d, lvl=%d)", (int)s_leak_gpio, raw_adc, digital_lvl);
-        } else if (s_leak_hold > 0) {
-            s_leak_hold--;
-        }
-        bool leak_wet = (s_leak_hold > 0);
-
-        // ── 5. Update shared readings ─────────────────────────
-        xSemaphoreTake(s_mutex, portMAX_DELAY);
-        if (ok[SENSOR_IDX_HOT_OUTLET])     s_readings.hot_outlet     = temps[SENSOR_IDX_HOT_OUTLET];
-        if (ok[SENSOR_IDX_CYLINDER_INLET]) s_readings.cylinder_inlet = temps[SENSOR_IDX_CYLINDER_INLET];
-        if (ok[SENSOR_IDX_MAINS_SUPPLY])   s_readings.mains_supply   = temps[SENSOR_IDX_MAINS_SUPPLY];
-        if (ok[SENSOR_IDX_TUNDISH])        s_readings.tundish        = temps[SENSOR_IDX_TUNDISH];
-        s_readings.leak_wet = leak_wet;
-        s_readings.valid    = true;
-
-        // Update per-role tracking
-        for (int i = 0; i < SENSOR_COUNT; i++) {
-            s_role_present[i] = ok[i];
-            if (ok[i]) s_role_temps[i] = temps[i];
+        xSemaphoreTake(s_mutex,portMAX_DELAY);
+        bool ready=s_bus_ok;
+        ciq::Rom due[ciq::registry_capacity]{};
+        size_t count=0;
+        for(size_t i=0;i<s_registry.count();++i) {
+            const auto& s=*s_registry.at(i);
+            if(s.present&&s.enabled&&(!s.has_sample||now_ms()-s.sample_ms>=s.interval_ms))
+                due[count++]=s.rom;
         }
         xSemaphoreGive(s_mutex);
-
-        ESP_LOGI(TAG, "Hot=%.2f  Inlet=%.2f  Mains=%.2f  Tundish=%.2f  Leak=%s (adc=%d)",
-                 s_readings.hot_outlet,
-                 s_readings.cylinder_inlet,
-                 s_readings.mains_supply,
-                 s_readings.tundish,
-                 leak_wet ? "WET!" : "dry",
-                 raw_adc);
-
-        // ── 6. Wait remainder of 1 s interval ─────────────────
-        vTaskDelay(pdMS_TO_TICKS(200));
+        if(!ready||!count) {
+            if(!ready)s_rescan_requested.store(true);
+            vTaskDelay(pdMS_TO_TICKS(ready?100:1000));continue;
+        }
+        if(!ds18b20_start_all_conversions()) {
+            xSemaphoreTake(s_mutex,portMAX_DELAY);
+            s_registry.invalidate_all();s_bus_ok=false;
+            xSemaphoreGive(s_mutex);
+            s_rescan_requested.store(true);vTaskDelay(pdMS_TO_TICKS(1000));continue;
+        }
+        // Externally powered DS18B20s, 12-bit conversion. One bus master only.
+        vTaskDelay(pdMS_TO_TICKS(760)+1);
+        const uint64_t converted=now_ms();
+        for(size_t i=0;i<count;++i) {
+            float temp=NAN;
+            const bool ok=ds18b20_read_temp(due[i].data(),&temp);
+            xSemaphoreTake(s_mutex,portMAX_DELAY);
+            // Low-level driver reports failure but not its cause: do not
+            // mislabel every failure as CRC. Invalid data remains unavailable.
+            s_registry.record(due[i],ok?temp:NAN,converted,true);
+            xSemaphoreGive(s_mutex);
+        }
+        const uint64_t elapsed=now_ms()-cycle;
+        if(elapsed<1000)vTaskDelay(pdMS_TO_TICKS(1000-elapsed)+1);
+        else vTaskDelay(1);
     }
 }
 
-sensor_readings_t sensors_get(void)
-{
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
-    sensor_readings_t copy = s_readings;
-    xSemaphoreGive(s_mutex);
-    return copy;
+static float role_value(ciq::Role role,uint64_t now) {
+    const auto* s=s_registry.assigned(role);
+    if(!s_storage_ok||!s_bus_ok||!s||ciq::SensorRegistry::quality(*s,now,required_max_age_ms)!=ciq::Quality::valid)return NAN;
+    return static_cast<float>(s->raw_c+s->offset_c);
 }
-
-sensor_map_t sensors_get_map(void)
-{
-    sensor_map_t map;
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
-    map.mapped      = s_mapped;
-    map.bus_count   = s_bus_count;
-    map.from_nvs    = s_from_nvs;
-    map.active_gpio = (int)s_sensors_gpio;
-    map.leak_gpio   = (int)s_leak_gpio;
-    memcpy(map.roms, s_roms, sizeof(s_roms));
-    memcpy(map.temps, s_role_temps, sizeof(s_role_temps));
-    memcpy(map.present, s_role_present, sizeof(s_role_present));
-    xSemaphoreGive(s_mutex);
-    return map;
+sensor_readings_t sensors_get(void) {
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    const auto now=now_ms();
+    sensor_readings_t r{};
+    r.hot_outlet=role_value(ciq::Role::hot_outlet,now);
+    r.cylinder_inlet=role_value(ciq::Role::cylinder_inlet,now);
+    r.mains_supply=role_value(ciq::Role::mains_supply,now);
+    r.tundish=role_value(ciq::Role::tundish,now);
+    r.valid=std::isfinite(r.hot_outlet)&&std::isfinite(r.cylinder_inlet)&&std::isfinite(r.mains_supply);
+    r.leak_wet=false; // Not installed, not a verified dry measurement.
+    xSemaphoreGive(s_mutex);return r;
 }
-
-int sensors_get_gpio(void)
-{
-    return (int)s_sensors_gpio;
-}
-
-void sensors_set_gpio(int pin)
-{
-    if (!sensors_gpio_allowed(pin)) return;
-    s_sensors_gpio = (gpio_num_t)pin;
-    s_leak_gpio = (s_sensors_gpio == GPIO_NUM_7) ? GPIO_NUM_6 : GPIO_NUM_7;
-    configure_ow_pin(s_sensors_gpio);
-    configure_leak_pin(s_leak_gpio);
-    nvs_set_ow_gpio((int32_t)s_sensors_gpio);
-    sensors_rescan();
-}
-
-void sensors_rescan(void)
-{
-    ESP_LOGI(TAG, "Re-scan requested via API");
-    s_rescan_requested = true;
-}
-
-bool sensors_swap_roles(int role_a, int role_b)
-{
-    if (role_a < 0 || role_a >= SENSOR_COUNT ||
-        role_b < 0 || role_b >= SENSOR_COUNT ||
-        role_a == role_b) {
-        return false;
+sensor_map_t sensors_get_map(void) {
+    sensor_map_t m{};
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    m.mapped=true;m.from_nvs=s_from_nvs;m.bus_count=s_bus_count;
+    m.active_gpio=static_cast<int>(s_sensors_gpio);m.leak_gpio=-1;
+    const auto now=now_ms();
+    for(int i=0;i<SENSOR_COUNT;++i) {
+        const auto* s=s_registry.assigned(legacy_roles[i]);
+        if(s)std::memcpy(m.roms[i],s->rom.data(),8);
+        else {std::memset(m.roms[i],0xff,8);if(i<3)m.mapped=false;}
+        m.temps[i]=role_value(legacy_roles[i],now);
+        m.present[i]=std::isfinite(m.temps[i]);
     }
+    xSemaphoreGive(s_mutex);return m;
+}
+int sensors_get_gpio(void){return static_cast<int>(s_sensors_gpio);}
+void sensors_set_gpio(int pin) {
+    // Do not reconfigure a live bus from an HTTP handler. Explicit boot
+    // configuration/migration will be provided through authenticated setup.
+    if(pin!=sensors_get_gpio())ESP_LOGW(TAG,"Live OneWire GPIO change refused");
+}
+void sensors_rescan(void){s_rescan_requested.store(true);}
+bool sensors_swap_roles(int,int){return false;} // legacy unauthenticated mutation disabled
 
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
-
-    // Swap ROMs
-    uint8_t tmp_rom[8];
-    memcpy(tmp_rom, s_roms[role_a], 8);
-    memcpy(s_roms[role_a], s_roms[role_b], 8);
-    memcpy(s_roms[role_b], tmp_rom, 8);
-
-    // Swap temps
-    float tmp_temp = s_role_temps[role_a];
-    s_role_temps[role_a] = s_role_temps[role_b];
-    s_role_temps[role_b] = tmp_temp;
-
-    // Swap present
-    bool tmp_present = s_role_present[role_a];
-    s_role_present[role_a] = s_role_present[role_b];
-    s_role_present[role_b] = tmp_present;
-
-    xSemaphoreGive(s_mutex);
-
-    // Persist new mapping to NVS
-    nvs_set_sensor_roms(s_roms);
-
-    ESP_LOGI(TAG, "Swapped roles: %s ↔ %s (saved to NVS)",
-             ROLE_NAMES[role_a], ROLE_NAMES[role_b]);
-
-    return true;
+namespace ciq {
+bool sensors_registry_snapshot(SensorRegistry& dst,uint32_t& revision,bool& storage_ok,bool& bus_ok) {
+    if(!s_mutex)return false;
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    dst=s_registry;revision=s_revision;storage_ok=s_storage_ok;bus_ok=s_bus_ok;
+    xSemaphoreGive(s_mutex);return true;
+}
+esp_err_t sensors_registry_assign(const Rom& rom,Role role,uint32_t expected_revision,
+                                 const char* name,const char* location,bool enabled,
+                                 bool logging,double offset,uint32_t interval) {
+    if(!s_mutex)return ESP_ERR_INVALID_STATE;
+    std::unique_ptr<SensorRegistry> next(new(std::nothrow) SensorRegistry);
+    if(!next)return ESP_ERR_NO_MEM;
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    esp_err_t err=ESP_ERR_INVALID_STATE;
+    if(s_storage_ok&&expected_revision==s_revision&&s_revision!=UINT32_MAX) {
+        *next=s_registry;
+        if(next->assign(rom,role)&&next->label(rom,name,location)&&
+           next->configure(rom,enabled,logging,offset,interval)) {
+            next->invalidate_all(); // no prior sample attributed to a new role
+            err=registry_save(*next,s_revision+1);
+            if(err==ESP_OK){s_registry=*next;++s_revision;s_from_nvs=true;}
+        } else err=ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreGive(s_mutex);return err;
+}
 }
