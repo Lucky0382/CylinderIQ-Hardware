@@ -8,6 +8,12 @@
 #include "uart_bridge.h"
 #include "wifi_ap.h"
 #include "web_dashboard.h"
+#include "research/sensor_runtime.hpp"
+#include "esp_timer.h"
+#include <memory>
+#include <new>
+#include <cstdio>
+#include <algorithm>
 
 #include <string.h>
 #include <stdlib.h>
@@ -84,6 +90,83 @@ static esp_err_t dispatch_local_s3(httpd_req_t *req,
     esp_err_t err = send_json_response(req, resp_status, resp_body);
     if (resp_body) free(resp_body);
     return err;
+}
+
+
+// Research sensor inventory (LAN HTTP only, read-only).
+// Paginated to keep JSON response and heap bounded. No mutation is exposed here.
+static esp_err_t handler_get_research_sensors(httpd_req_t* req) {
+    size_t offset=0;
+    char query[64],value[12];
+    const auto len=httpd_req_get_url_query_len(req);
+    if(len) {
+        if(len>=sizeof(query)||httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK)
+            return send_json_response(req,400,"{\"error\":\"invalid query\"}");
+        if(httpd_query_key_value(query,"offset",value,sizeof(value))==ESP_OK) {
+            char* end=nullptr; const auto n=strtoul(value,&end,10);
+            if(end==value||*end||n>ciq::registry_capacity)
+                return send_json_response(req,400,"{\"error\":\"invalid offset\"}");
+            offset=static_cast<size_t>(n);
+        }
+    }
+    std::unique_ptr<ciq::SensorRegistry> reg(new(std::nothrow) ciq::SensorRegistry);
+    uint32_t rev=0;bool storage=false,bus=false;
+    if(!reg||!ciq::sensors_registry_snapshot(*reg,rev,storage,bus))
+        return send_json_response(req,503,"{\"error\":\"registry unavailable\"}");
+    const char* roles[]={"unassigned","hot_outlet","cylinder_inlet","mains_supply","tundish",
+        "cylinder_upper","cylinder_middle","cylinder_lower","pre_nrv","post_nrv","ambient",
+        "tap_hot","tap_cold","waste_trap","custom"};
+    const char* qualities[]={"missing","awaiting_sample","valid","stale","crc_error","disabled","invalid"};
+    const uint64_t now=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    cJSON* root=cJSON_CreateObject();
+    cJSON* entries=cJSON_CreateArray();
+    if(!root||!entries) {
+        cJSON_Delete(root);cJSON_Delete(entries);
+        return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    }
+    cJSON_AddNumberToObject(root,"v",1);
+    cJSON_AddNumberToObject(root,"revision",rev);
+    cJSON_AddBoolToObject(root,"storage_ok",storage);
+    cJSON_AddBoolToObject(root,"bus_ok",bus);
+    cJSON_AddStringToObject(root,"leak_status","not_installed");
+    cJSON_AddNumberToObject(root,"capacity",ciq::registry_capacity);
+    cJSON_AddNumberToObject(root,"count",reg->count());
+    cJSON_AddNumberToObject(root,"offset",offset);
+    const auto last=std::min(reg->count(),offset+size_t(8));
+    if(last<reg->count())cJSON_AddNumberToObject(root,"next_offset",last);
+    else cJSON_AddNullToObject(root,"next_offset");
+    cJSON_AddItemToObject(root,"sensors",entries);
+    for(size_t i=offset;i<last;++i) {
+        const auto& s=*reg->at(i);
+        auto* item=cJSON_CreateObject();
+        if(!item){cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");}
+        char rom[17]; for(size_t j=0;j<8;++j)snprintf(rom+j*2,3,"%02X",static_cast<unsigned>(s.rom[j]));
+        cJSON_AddStringToObject(item,"rom",rom);
+        cJSON_AddStringToObject(item,"role",roles[static_cast<unsigned>(s.role)]);
+        cJSON_AddStringToObject(item,"name",s.name.data());
+        cJSON_AddStringToObject(item,"location",s.location.data());
+        cJSON_AddBoolToObject(item,"present",s.present&&bus);
+        cJSON_AddBoolToObject(item,"enabled",s.enabled);
+        cJSON_AddBoolToObject(item,"logging",s.logging);
+        cJSON_AddNumberToObject(item,"offset_c",s.offset_c);
+        cJSON_AddNumberToObject(item,"interval_ms",s.interval_ms);
+        cJSON_AddNumberToObject(item,"errors",s.errors);
+        const auto q=bus?ciq::SensorRegistry::quality(s,now,std::max<uint64_t>(3000,uint64_t(s.interval_ms)*3)):ciq::Quality::invalid;
+        cJSON_AddStringToObject(item,"quality",qualities[static_cast<unsigned>(q)]);
+        if(q==ciq::Quality::valid) {
+            cJSON_AddNumberToObject(item,"raw_c",s.raw_c);
+            cJSON_AddNumberToObject(item,"temperature_c",s.raw_c+s.offset_c);
+        } else {cJSON_AddNullToObject(item,"raw_c");cJSON_AddNullToObject(item,"temperature_c");}
+        if(s.has_sample&&now>=s.sample_ms) {
+            char ts[24];snprintf(ts,sizeof(ts),"%llu",static_cast<unsigned long long>(s.sample_ms));
+            cJSON_AddStringToObject(item,"sample_mono_ms",ts);
+            cJSON_AddNumberToObject(item,"age_ms",static_cast<double>(now-s.sample_ms));
+        } else {cJSON_AddNullToObject(item,"sample_mono_ms");cJSON_AddNullToObject(item,"age_ms");}
+        cJSON_AddItemToArray(entries,item);
+    }
+    char* out=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+    if(!out)return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    auto result=send_json_response(req,200,out);free(out);return result;
 }
 
 // ── V1 Compat: GET /sensor/<name> ──────────────────────────────
@@ -227,6 +310,8 @@ static const httpd_uri_t s_routes[] = {
 
     // V1 ESPHome compatibility (wildcard)
     { .uri = "/sensor/*",          .method = HTTP_GET,  .handler = handler_sensor_v1,               .user_ctx = NULL },
+
+    { .uri = "/api/v1/sensors", .method = HTTP_GET, .handler = handler_get_research_sensors, .user_ctx = NULL },
 
     // V2 GET routes
     { .uri = "/sensors",           .method = HTTP_GET,  .handler = handler_get_sensors,             .user_ctx = NULL },
