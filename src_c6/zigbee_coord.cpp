@@ -175,8 +175,11 @@ int zigbee_coord_roles_set(uint32_t expected,const uint8_t upper[8],const uint8_
         else {
             const auto b=ciq::encode_roles(candidate);nvs_handle_t h;
             auto e=nvs_open(roles_ns,NVS_READWRITE,&h);
-            if(e==ESP_OK){e=nvs_set_blob(h,roles_key,b.data(),b.size());
-                if(e==ESP_OK)e=nvs_commit(h);nvs_close(h);}
+            if(e==ESP_OK){
+                e=nvs_set_blob(h,roles_key,b.data(),b.size());
+                if(e==ESP_OK)e=nvs_commit(h);
+                nvs_close(h);
+            }
             if(e==ESP_OK){s_roles=candidate;result=200;}
             else s_roles_storage_ok=false; // uncertain persistence: require recovery/reload
         }
