@@ -165,11 +165,8 @@ void nvs_store_init(void)
     configASSERT(s_nvs_mutex);
 
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "NVS partition erased (no free pages or version mismatch)");
-        nvs_flash_erase();
-        err = nvs_flash_init();
-    }
+    // Preserve configuration on errors; stop initialization rather than erase.
+    if (err != ESP_OK) ESP_LOGE(TAG, "NVS initialization failed; explicit recovery required: %s", esp_err_to_name(err));
     ESP_ERROR_CHECK(err);
     ESP_LOGI(TAG, "NVS initialised");
 }
