@@ -3,6 +3,7 @@
 #include "sensors.h"
 #include "nvs_store.h"
 #include "research/sensor_runtime.hpp"
+#include "research/raw_archive.hpp"
 #include "research/registry_store.hpp"
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -366,6 +367,8 @@ void sensors_task(void*) {
         bool ready=s_bus_ok;
         const uint32_t cycle_revision=s_revision;
         ciq::Rom due[ciq::registry_capacity]{};
+        ciq::RawSample raw[ciq::registry_capacity]{};
+        bool log_raw[ciq::registry_capacity]{};
         size_t count=0;
         for(size_t i=0;i<s_registry.count();++i) {
             const auto& s=*s_registry.at(i);
@@ -374,7 +377,13 @@ void sensors_task(void*) {
             // Required channels are read together every conversion; otherwise
             // different intervals can starve the coherent thermal model.
             if(s.present&&s.enabled&&(required||!s.has_sample||now_ms()-s.sample_ms>=s.interval_ms))
-                due[count++]=s.rom;
+            {
+                due[count]=s.rom;
+                auto& r=raw[count];std::memcpy(r.rom,s.rom.data(),8);
+                r.sensor_revision=cycle_revision;r.role=static_cast<uint8_t>(s.role);
+                r.offset_c=static_cast<float>(s.offset_c);r.interval_ms=s.interval_ms;
+                log_raw[count]=s.logging;++count;
+            }
         }
         xSemaphoreGive(s_mutex);
         if(!ready||!count) {
@@ -384,7 +393,16 @@ void sensors_task(void*) {
         if(!ds18b20_start_all_conversions()) {
             xSemaphoreTake(s_mutex,portMAX_DELAY);
             s_registry.invalidate_all();s_bus_ok=false;
+            const bool changed=cycle_revision!=s_revision;
             xSemaphoreGive(s_mutex);
+            size_t logged=0;
+            const auto failed_at=now_ms();
+            for(size_t i=0;i<count;++i)if(log_raw[i]) {
+                auto r=ciq::finish_raw(raw[i],0,failed_at,false,false,true,NAN);
+                if(changed)r.flags|=ciq::configuration_changed;
+                raw[logged++]=r;
+            }
+            ciq::raw_archive_append(raw,logged);
             s_rescan_requested.store(true);vTaskDelay(pdMS_TO_TICKS(1000));continue;
         }
         // Externally powered DS18B20s, 12-bit conversion. One bus master only.
@@ -396,12 +414,20 @@ void sensors_task(void*) {
             float temp=NAN; bool crc_ok=true;
             const bool ok=ds18b20_read_temp(due[i].data(),&temp,&crc_ok);
             temperatures[i]=ok?temp:NAN;checks[i]=crc_ok;
+            raw[i]=ciq::finish_raw(raw[i],converted,now_ms(),true,ok,crc_ok,temp);
         }
         // Publish the entire conversion together, never partially updated role values.
         xSemaphoreTake(s_mutex,portMAX_DELAY);
-        if(cycle_revision==s_revision)
-            for(size_t i=0;i<count;++i)s_registry.record(due[i],temperatures[i],converted,checks[i]);
+        const bool changed=cycle_revision!=s_revision;
+        for(size_t i=0;i<count;++i) {
+            if(changed)raw[i].flags|=ciq::configuration_changed;
+            else if(!s_registry.record(due[i],temperatures[i],converted,checks[i]))
+                raw[i].flags|=ciq::registry_rejected;
+        }
         xSemaphoreGive(s_mutex);
+        size_t logged=0;
+        for(size_t i=0;i<count;++i)if(log_raw[i])raw[logged++]=raw[i];
+        ciq::raw_archive_append(raw,logged);
         const uint64_t elapsed=now_ms()-cycle;
         if(elapsed<1000)vTaskDelay(pdMS_TO_TICKS(1000-elapsed)+1);
         else vTaskDelay(1);
