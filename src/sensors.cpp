@@ -369,7 +369,11 @@ void sensors_task(void*) {
         size_t count=0;
         for(size_t i=0;i<s_registry.count();++i) {
             const auto& s=*s_registry.at(i);
-            if(s.present&&s.enabled&&(!s.has_sample||now_ms()-s.sample_ms>=s.interval_ms))
+            const bool required=s.role==ciq::Role::hot_outlet||s.role==ciq::Role::cylinder_inlet||
+                s.role==ciq::Role::mains_supply;
+            // Required channels are read together every conversion; otherwise
+            // different intervals can starve the coherent thermal model.
+            if(s.present&&s.enabled&&(required||!s.has_sample||now_ms()-s.sample_ms>=s.interval_ms))
                 due[count++]=s.rom;
         }
         xSemaphoreGive(s_mutex);
@@ -470,6 +474,10 @@ esp_err_t sensors_registry_assign(const Rom& rom,Role role,uint32_t expected_rev
     if(!next)return ESP_ERR_NO_MEM;
     xSemaphoreTake(s_mutex,portMAX_DELAY);
     esp_err_t err=ESP_ERR_INVALID_STATE;
+    const bool required=role==Role::hot_outlet||role==Role::cylinder_inlet||role==Role::mains_supply;
+    if(required&&enabled&&interval!=1000) {
+        xSemaphoreGive(s_mutex);return ESP_ERR_INVALID_ARG;
+    }
     if(s_storage_ok&&expected_revision==s_revision&&s_revision!=UINT32_MAX) {
         *next=s_registry;
         if(next->assign(rom,role)&&next->label(rom,name,location)&&
