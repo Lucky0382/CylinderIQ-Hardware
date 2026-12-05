@@ -1,5 +1,5 @@
 #include "tap_event_store.hpp"
-#include "tap_event_ledger->hpp"
+#include "tap_event_ledger.hpp"
 #include "../uart_bridge.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -71,7 +71,7 @@ esp_err_t load(){
 esp_err_t persist(const TapEventRecord& r){
     nvs_stats_t stats{};auto e=nvs_get_stats(partition,&stats);
     if(e!=ESP_OK)return e;
-    // Advisory guard, not a reservation: concurrent writers may still consume space.
+    // Dedicated partition reserve for NVS housekeeping.
     if(stats.free_entries<reserve_entries+8)return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
     nvs_handle_t h;e=nvs_open_from_partition(partition,ns,NVS_READWRITE,&h);if(e!=ESP_OK)return e;
     char key[12];key_for(ledger->count(),key);const auto b=encode_tap_record(r);
