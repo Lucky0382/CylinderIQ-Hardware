@@ -586,6 +586,7 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/*",                 .method = HTTP_OPTIONS, .handler = handler_options,              .user_ctx = NULL },
 
     // Switch & Valve control (forwarded to C6 coordinator)
+    { .uri = "/metering/*", .method = HTTP_GET, .handler = handler_get_zigbee_devices, .user_ctx = NULL },
     { .uri = "/devices/*", .method = HTTP_GET, .handler = handler_get_zigbee_devices, .user_ctx = NULL },
     { .uri = "/switches",          .method = HTTP_GET,  .handler = handler_get_switches,            .user_ctx = NULL },
     { .uri = "/switch/top/on",     .method = HTTP_POST, .handler = handler_switch_top_on,           .user_ctx = NULL },
