@@ -54,6 +54,10 @@ bool uart_bridge_request_c6(const char *method,
                             int        *out_status,
                             char      **out_body);
 
+// Internal commissioning transport: exact research paths only.
+// Callers must enforce physical presence/commissioning authorization.
+bool uart_bridge_commission_c6(const char *path,const char *body,int *status,char **response);
+
 #ifdef __cplusplus
 }
 #endif
