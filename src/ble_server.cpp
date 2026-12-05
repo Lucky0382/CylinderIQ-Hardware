@@ -97,7 +97,9 @@ static void handle_ble_command(const char *json_in, char **resp_out)
         return;
     }
 
-    const char *cmd    = jcmd->valuestring;
+    char cmd_buffer[64];
+    snprintf(cmd_buffer,sizeof(cmd_buffer),"%s",jcmd->valuestring);
+    const char *cmd=cmd_buffer;
     const char *method = "POST";
     char        path[64];
 
@@ -142,12 +144,6 @@ static void handle_ble_command(const char *json_in, char **resp_out)
         cJSON_DeleteItemFromObject(body, "profile_id");
         cJSON_DeleteItemFromObject(body, "preset");
 
-    } else if (strcmp(cmd, "learn_start") == 0) {
-        strncpy(path, "/learn/start", sizeof(path));
-
-    } else if (strcmp(cmd, "learn_stop") == 0) {
-        strncpy(path, "/learn/stop", sizeof(path));
-
     } else if (strcmp(cmd, "ping") == 0) {
         cJSON_Delete(body);
         cJSON_Delete(msg);
@@ -157,68 +153,6 @@ static void handle_ble_command(const char *json_in, char **resp_out)
     } else if (strcmp(cmd, "get_sensors") == 0 || strcmp(cmd, "sensors") == 0) {
         strncpy(path, "/sensors", sizeof(path));
         method = "GET";
-
-    } else if (strcmp(cmd, "switch") == 0) {
-        cJSON *jslot  = cJSON_GetObjectItem(msg, "slot");
-        cJSON *jstate = cJSON_GetObjectItem(msg, "state");
-        const char *slot  = cJSON_IsString(jslot)  ? jslot->valuestring  : "top";
-        const char *state = cJSON_IsString(jstate) ? jstate->valuestring : "off";
-        snprintf(path, sizeof(path), "/switch/%s/%s", slot, state);
-        cJSON_Delete(body);
-        cJSON_Delete(msg);
-        char *resp_c6 = NULL;
-        int status_c6 = 503;
-        bool ok = uart_bridge_request_c6("POST", path, "", &status_c6, &resp_c6);
-        if (ok && resp_c6) {
-            cJSON *c6_obj = cJSON_Parse(resp_c6);
-            if (c6_obj) {
-                cJSON_AddStringToObject(c6_obj, "cmd", "switch");
-                cJSON_AddStringToObject(c6_obj, "slot", slot);
-                cJSON_AddStringToObject(c6_obj, "state", state);
-                *resp_out = cJSON_PrintUnformatted(c6_obj);
-                cJSON_Delete(c6_obj);
-                free(resp_c6);
-            } else {
-                *resp_out = resp_c6;
-            }
-        } else {
-            *resp_out = strdup("{\"ok\":false,\"err\":\"c6_timeout\",\"cmd\":\"switch\"}");
-        }
-        return;
-
-    } else if (strcmp(cmd, "switch_pair") == 0) {
-        cJSON *jslot = cJSON_GetObjectItem(msg, "slot");
-        const char *slot = cJSON_IsString(jslot) ? jslot->valuestring : "top";
-        char req_body[64];
-        snprintf(req_body, sizeof(req_body), "{\"slot\":\"%s\",\"duration\":180}", slot);
-        cJSON_Delete(body);
-        cJSON_Delete(msg);
-        char *resp_c6 = NULL;
-        int status_c6 = 503;
-        bool ok = uart_bridge_request_c6("POST", "/switch/pair", req_body, &status_c6, &resp_c6);
-        if (ok && resp_c6) {
-            *resp_out = resp_c6;
-        } else {
-            *resp_out = strdup("{\"ok\":false,\"err\":\"c6_timeout\",\"cmd\":\"switch_pair\"}");
-        }
-        return;
-
-    } else if (strcmp(cmd, "switch_clear") == 0) {
-        cJSON *jslot = cJSON_GetObjectItem(msg, "slot");
-        const char *slot = cJSON_IsString(jslot) ? jslot->valuestring : "top";
-        char req_body[64];
-        snprintf(req_body, sizeof(req_body), "{\"slot\":\"%s\"}", slot);
-        cJSON_Delete(body);
-        cJSON_Delete(msg);
-        char *resp_c6 = NULL;
-        int status_c6 = 503;
-        bool ok = uart_bridge_request_c6("POST", "/switch/clear", req_body, &status_c6, &resp_c6);
-        if (ok && resp_c6) {
-            *resp_out = resp_c6;
-        } else {
-            *resp_out = strdup("{\"ok\":false,\"err\":\"c6_timeout\",\"cmd\":\"switch_clear\"}");
-        }
-        return;
 
     } else if (strcmp(cmd, "switches") == 0 || strcmp(cmd, "get_switches") == 0) {
         cJSON_Delete(body);
@@ -233,36 +167,6 @@ static void handle_ble_command(const char *json_in, char **resp_out)
         }
         return;
 
-    } else if (strcmp(cmd, "tank_size") == 0 || strcmp(cmd, "set_tank_size") == 0) {
-        cJSON *jsize = cJSON_GetObjectItem(msg, "size");
-        if (cJSON_IsNumber(jsize)) {
-            int32_t sz = (int32_t)jsize->valuedouble;
-            if (sz >= 40 && sz <= 1000) {
-                nvs_set_tank_size(sz);
-                calc_run();
-                ESP_LOGI(TAG, "BLE set tank_size to %d L", (int)sz);
-            }
-        }
-        cJSON_Delete(body);
-        cJSON_Delete(msg);
-        *resp_out = strdup("{\"ok\":true,\"cmd\":\"tank_size\"}");
-        return;
-
-    } else if (strcmp(cmd, "desired_temp") == 0 || strcmp(cmd, "set_desired_temp") == 0) {
-        cJSON *jtemp = cJSON_GetObjectItem(msg, "temp");
-        if (cJSON_IsNumber(jtemp)) {
-            float dt = (float)jtemp->valuedouble;
-            if (dt >= 35.0f && dt <= 65.0f) {
-                nvs_set_desired_temp(dt);
-                calc_run();
-                ESP_LOGI(TAG, "BLE set desired_temp to %.1f °C", dt);
-            }
-        }
-        cJSON_Delete(body);
-        cJSON_Delete(msg);
-        *resp_out = strdup("{\"ok\":true,\"cmd\":\"desired_temp\"}");
-        return;
-
     } else if (strcmp(cmd, "sensor_map") == 0 || strcmp(cmd, "get_sensor_map") == 0) {
         strncpy(path, "/sensors/map", sizeof(path));
         method = "GET";
@@ -274,44 +178,6 @@ static void handle_ble_command(const char *json_in, char **resp_out)
     } else if (strcmp(cmd, "sensor_rescan") == 0) {
         strncpy(path, "/sensors/rescan", sizeof(path));
         method = "POST";
-
-    } else if (strcmp(cmd, "reset_alert") == 0 || strcmp(cmd, "silence_alert") == 0) {
-        strncpy(path, "/alert/reset", sizeof(path));
-        method = "POST";
-
-    } else if (strcmp(cmd, "simulation") == 0) {
-        cJSON *jact = cJSON_GetObjectItem(msg, "action");
-        const char *act = cJSON_IsString(jact) ? jact->valuestring : "start";
-        if (strcmp(act, "stop") == 0) {
-            strncpy(path, "/simulation/stop", sizeof(path));
-        } else {
-            strncpy(path, "/simulation/start", sizeof(path));
-        }
-        method = "POST";
-
-    } else if (strcmp(cmd, "simulation_start") == 0 || strcmp(cmd, "start_simulation") == 0) {
-        strncpy(path, "/simulation/start", sizeof(path));
-        method = "POST";
-
-    } else if (strcmp(cmd, "simulation_stop") == 0 || strcmp(cmd, "stop_simulation") == 0) {
-        strncpy(path, "/simulation/stop", sizeof(path));
-        method = "POST";
-
-    } else if (strcmp(cmd, "valve") == 0 || strcmp(cmd, "shutoff") == 0) {
-        cJSON *jstate = cJSON_GetObjectItem(msg, "state");
-        const char *state = cJSON_IsString(jstate) ? jstate->valuestring : "close";
-        snprintf(path, sizeof(path), "/%s/%s", cmd, state);
-        cJSON_Delete(body);
-        cJSON_Delete(msg);
-        char *resp_c6 = NULL;
-        int status_c6 = 503;
-        bool ok = uart_bridge_request_c6("POST", path, "", &status_c6, &resp_c6);
-        if (ok && resp_c6) {
-            *resp_out = resp_c6;
-        } else {
-            *resp_out = strdup("{\"ok\":true,\"cmd\":\"valve_dispatched\"}");
-        }
-        return;
 
     } else {
         cJSON_Delete(body);
