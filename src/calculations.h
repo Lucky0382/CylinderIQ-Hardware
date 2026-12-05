@@ -5,6 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#define CIQ_COMPARISON_COUNT 5
 typedef struct {
     float hot_outlet,cylinder_inlet,mains_supply,tundish;
     bool leak_wet,leak_alert,tundish_alert;
@@ -17,6 +18,9 @@ typedef struct {
     float snapshot_usable,actual_usable_litres,ha_reference_litres;
     float usable_litres,hot_pct,showers_remaining,baths_remaining,recovery_min,cost_pence;
     float target_c,capacity_l;
+    float comparison_target_c[CIQ_COMPARISON_COUNT];
+    float comparison_raw_l[CIQ_COMPARISON_COUNT];
+    float comparison_gated_l[CIQ_COMPARISON_COUNT];
     bool valid,initialized;
 } calc_result_t;
 void calc_init(void);
