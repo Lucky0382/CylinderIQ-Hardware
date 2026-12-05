@@ -111,6 +111,7 @@ void uart_bridge_rx_task(void *arg)
     char *line = (char *)malloc(LINE_BUF_SIZE);
     configASSERT(line);
     int line_pos = 0;
+    bool discarding_frame=false;
 
     // Heartbeat: log total bytes received every 10 s so we can confirm
     // whether the S3 is "hearing" anything from the C6 at all.
@@ -134,6 +135,7 @@ void uart_bridge_rx_task(void *arg)
         total_bytes++;
 
         if (ch == '\n' || ch == '\r') {
+            if(discarding_frame){discarding_frame=false;line_pos=0;continue;}
             if (line_pos == 0) continue;   // skip blank lines
             line[line_pos] = '\0';
 
@@ -198,12 +200,14 @@ void uart_bridge_rx_task(void *arg)
 
         } else {
             // Accumulate character
+            if(discarding_frame)continue;
             if (line_pos < LINE_BUF_SIZE - 1) {
                 line[line_pos++] = (char)ch;
             } else {
                 // Overrun — discard and reset
                 ESP_LOGW(TAG, "RX line buffer overrun — discarding");
                 line_pos = 0;
+                discarding_frame=true;
             }
         }
     }
