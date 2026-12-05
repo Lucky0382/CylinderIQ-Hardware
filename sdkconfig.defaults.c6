@@ -38,3 +38,6 @@ CONFIG_ZB_MAIN_TASK_STACK_SIZE=12288
 # marginal USB power, causing a reset loop that repeatedly re-enumerates
 # the onboard USB-UART chip. Lower sensitivity to stop false resets.
 CONFIG_ESP_BROWNOUT_DET_LVL_SEL_3=y
+
+# New OTA images require explicit confirmation.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
