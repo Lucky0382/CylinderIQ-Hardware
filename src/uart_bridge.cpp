@@ -5,6 +5,8 @@
 #include "uart_bridge.h"
 #include "api_handlers.h"
 #include "calculations.h"
+#include "esp_random.h"
+#include <cmath>
 
 #include <string.h>
 #include <stdio.h>
@@ -26,6 +28,15 @@ static SemaphoreHandle_t s_c6_resp_ready = NULL;
 static int               s_c6_resp_status = 500;
 static char             *s_c6_resp_body = NULL;
 static uint32_t          s_c6_req_id = 1;
+static SemaphoreHandle_t s_c6_response_lock=nullptr;
+static uint32_t s_pending_id=0;
+static bool s_response_received=false;
+static bool read_request_id(cJSON* item,uint32_t& id) {
+    if(!cJSON_IsNumber(item)||!std::isfinite(item->valuedouble)||
+       item->valuedouble<1||item->valuedouble>UINT32_MAX||
+       std::floor(item->valuedouble)!=item->valuedouble)return false;
+    id=static_cast<uint32_t>(item->valuedouble);return true;
+}
 
 // Working buffer for incoming line assembly
 #define LINE_BUF_SIZE   4096
@@ -43,6 +54,8 @@ void uart_bridge_init(void)
     s_c6_resp_ready = xSemaphoreCreateBinary();
     configASSERT(s_c6_req_mutex);
     configASSERT(s_c6_resp_ready);
+    s_c6_response_lock=xSemaphoreCreateMutex();configASSERT(s_c6_response_lock);
+    s_c6_req_id=esp_random(); // correlation seed, not an authentication credential
 
     uart_config_t cfg = {
         .baud_rate           = UART_BRIDGE_BAUD,
@@ -145,7 +158,7 @@ void uart_bridge_rx_task(void *arg)
             line_pos = 0;
 
             // ── Parse incoming JSON line ──────────────────────
-            cJSON *msg = cJSON_Parse(line);
+            cJSON *msg = cJSON_ParseWithOpts(line,nullptr,1);
             if (!msg) {
                 ESP_LOGW(TAG, "JSON parse error: %.80s", line);
                 continue;
@@ -162,16 +175,25 @@ void uart_bridge_rx_task(void *arg)
                 continue;
             }
 
-            if (strcmp(jtype->valuestring, "res") == 0) {
-                cJSON *jstatus = cJSON_GetObjectItem(msg, "status");
-                cJSON *jbody_res = cJSON_GetObjectItem(msg, "body");
-                s_c6_resp_status = jstatus ? (int)jstatus->valuedouble : 500;
-                if (s_c6_resp_body) free(s_c6_resp_body);
-                s_c6_resp_body = (jbody_res && cJSON_IsString(jbody_res)) ? strdup(jbody_res->valuestring) : strdup("{}");
-                xSemaphoreGive(s_c6_resp_ready);
-                ESP_LOGD(TAG, "RES from C6: status=%d", s_c6_resp_status);
-                cJSON_Delete(msg);
-                continue;
+            if (strcmp(jtype->valuestring,"res")==0) {
+                uint32_t id=0;
+                auto* status=cJSON_GetObjectItemCaseSensitive(msg,"status");
+                auto* body=cJSON_GetObjectItemCaseSensitive(msg,"body");
+                if(read_request_id(jid,id)&&cJSON_IsNumber(status)&&
+                   status->valuedouble>=100&&status->valuedouble<=599&&
+                   std::floor(status->valuedouble)==status->valuedouble&&cJSON_IsString(body)) {
+                    xSemaphoreTake(s_c6_response_lock,portMAX_DELAY);
+                    if(id==s_pending_id&&!s_response_received) {
+                        char* copy=strdup(body->valuestring);
+                        if(copy) {
+                            s_c6_resp_body=copy;s_c6_resp_status=static_cast<int>(status->valuedouble);
+                            s_response_received=true;
+                            xSemaphoreGive(s_c6_resp_ready);
+                        }
+                    }
+                    xSemaphoreGive(s_c6_response_lock);
+                }
+                cJSON_Delete(msg);continue;
             }
 
             if (strcmp(jtype->valuestring, "req") != 0) {
@@ -180,9 +202,12 @@ void uart_bridge_rx_task(void *arg)
                 continue;
             }
 
-            uint32_t req_id = jid ? (uint32_t)jid->valuedouble : 0;
-            const char *method = jmethod ? jmethod->valuestring : "GET";
-            const char *path   = jpath   ? jpath->valuestring   : "/";
+            uint32_t req_id=0;
+            if(!read_request_id(jid,req_id)||!cJSON_IsString(jmethod)||!cJSON_IsString(jpath)) {
+                cJSON_Delete(msg);continue;
+            }
+            const char *method=jmethod->valuestring;
+            const char *path=jpath->valuestring;
             const char *body   = (jbody && cJSON_IsString(jbody)) ? jbody->valuestring : "";
 
             ESP_LOGD(TAG, "REQ id=%lu %s %s", (unsigned long)req_id, method, path);
@@ -266,71 +291,46 @@ void uart_bridge_push_task(void *arg)
 // uart_bridge_request_c6 — forward switch requests to C6
 // ──────────────────────────────────────────────────────────────
 
-bool uart_bridge_request_c6(const char *method,
-                            const char *path,
-                            const char *body,
-                            int        *out_status,
-                            char      **out_body)
-{
-    // Interim monitoring-only build: no actuator or pairing commands through legacy transport.
-    // This is a temporary commissioning restriction, not a thermal safety algorithm.
-    if (!method || strcmp(method,"GET")!=0) {
-        *out_status=503;
-        *out_body=NULL;
-        return false;
+static bool request_c6(const char* method,const char* path,const char* body,
+                       int* out_status,char** out_body) {
+    if(!out_status||!out_body)return false;
+    *out_status=503;*out_body=nullptr;
+    if(!method||!path||!s_c6_req_mutex||!s_c6_response_lock)return false;
+    if(xSemaphoreTake(s_c6_req_mutex,pdMS_TO_TICKS(2500))!=pdTRUE)return false;
+    uint32_t id=++s_c6_req_id;if(!id)id=++s_c6_req_id;
+    auto* req=cJSON_CreateObject();
+    const bool ok=req&&cJSON_AddStringToObject(req,"type","req")&&
+        cJSON_AddNumberToObject(req,"id",id)&&cJSON_AddStringToObject(req,"method",method)&&
+        cJSON_AddStringToObject(req,"path",path)&&cJSON_AddStringToObject(req,"body",body?body:"");
+    char* frame=ok?cJSON_PrintUnformatted(req):nullptr;cJSON_Delete(req);
+    if(!frame||strlen(frame)>=LINE_BUF_SIZE) {
+        free(frame);xSemaphoreGive(s_c6_req_mutex);return false;
     }
-    if (!s_c6_req_mutex) {
-        *out_status = 503;
-        *out_body = NULL;
-        return false;
-    }
-
-    if (xSemaphoreTake(s_c6_req_mutex, pdMS_TO_TICKS(2500)) != pdTRUE) {
-        ESP_LOGW(TAG, "C6 request mutex timeout");
-        *out_status = 503;
-        *out_body   = NULL;
-        return false;
-    }
-
-    uint32_t req_id = s_c6_req_id++ & 0xFFFF;
-    cJSON *req = cJSON_CreateObject();
-    cJSON_AddStringToObject(req, "type",   "req");
-    cJSON_AddNumberToObject(req, "id",     (double)req_id);
-    cJSON_AddStringToObject(req, "method", method);
-    cJSON_AddStringToObject(req, "path",   path);
-    cJSON_AddStringToObject(req, "body",   body ? body : "");
-    char *req_str = cJSON_PrintUnformatted(req);
-    cJSON_Delete(req);
-
-    if (!req_str) {
-        xSemaphoreGive(s_c6_req_mutex);
-        *out_status = 500;
-        *out_body   = NULL;
-        return false;
-    }
-
-    // Flush any leftover semaphore
-    xSemaphoreTake(s_c6_resp_ready, 0);
-    if (s_c6_resp_body) {
-        free(s_c6_resp_body);
-        s_c6_resp_body = NULL;
-    }
-
-    uart_bridge_send(req_str);
-    free(req_str);
-
-    bool got_resp = (xSemaphoreTake(s_c6_resp_ready, pdMS_TO_TICKS(2500)) == pdTRUE);
-    if (got_resp) {
-        *out_status = s_c6_resp_status;
-        *out_body   = s_c6_resp_body;   // caller takes ownership
-        s_c6_resp_body = NULL;
-    } else {
-        ESP_LOGD(TAG, "C6 response timeout for %s %s", method, path);
-        *out_status = 504;
-        *out_body   = NULL;
-    }
-
-    xSemaphoreGive(s_c6_req_mutex);
-    return got_resp;
+    xSemaphoreTake(s_c6_response_lock,portMAX_DELAY);
+    xSemaphoreTake(s_c6_resp_ready,0);free(s_c6_resp_body);s_c6_resp_body=nullptr;
+    s_pending_id=id;s_response_received=false;
+    xSemaphoreGive(s_c6_response_lock);
+    uart_bridge_send(frame);free(frame);
+    const bool signalled=xSemaphoreTake(s_c6_resp_ready,pdMS_TO_TICKS(2500))==pdTRUE;
+    xSemaphoreTake(s_c6_response_lock,portMAX_DELAY);
+    const bool received=signalled&&s_response_received&&s_pending_id==id;
+    if(received){*out_status=s_c6_resp_status;*out_body=s_c6_resp_body;s_c6_resp_body=nullptr;}
+    else {*out_status=504;free(s_c6_resp_body);s_c6_resp_body=nullptr;}
+    s_pending_id=0;s_response_received=false;
+    xSemaphoreGive(s_c6_response_lock);
+    xSemaphoreGive(s_c6_req_mutex);return received;
 }
 
+bool uart_bridge_request_c6(const char* method,const char* path,const char* body,
+                            int* status,char** response) {
+    if(!status||!response)return false;
+    // The generic legacy proxy remains read-only.
+    if(!method||strcmp(method,"GET")!=0){*status=503;*response=nullptr;return false;}
+    return request_c6(method,path,body,status,response);
+}
+bool uart_bridge_commission_c6(const char* path,const char* body,int* status,char** response) {
+    if(!status||!response)return false;
+    if(!path||(strcmp(path,"/research/roles")&&strcmp(path,"/research/join/open")&&
+               strcmp(path,"/research/join/close"))){*status=403;*response=nullptr;return false;}
+    return request_c6("POST",path,body,status,response);
+}
