@@ -1,5 +1,8 @@
-# Name,      Type, SubType, Offset,   Size,    Flags
-nvs,         data, nvs,     0x9000,   0x6000,
-phy_init,    data, phy,     0xf000,   0x1000,
-factory,     app,  factory, 0x10000,  0x200000,
-zigbee,      data, nvs,     0x210000, 0x80000,
+# OTA v1: preserve original Zigbee dataset exactly at 0x210000.
+# Name, Type, SubType, Offset, Size, Flags
+nvs, data, nvs, 0x9000, 0x6000,
+phy_init, data, phy, 0xf000, 0x1000,
+ota_0, app, ota_0, 0x10000, 0x160000,
+zigbee, data, nvs, 0x210000, 0x80000,
+otadata, data, ota, 0x290000, 0x2000,
+ota_1, app, ota_1, 0x2a0000, 0x160000,
