@@ -548,6 +548,8 @@ static esp_err_t handler_get_dashboard(httpd_req_t *req)
 
 static esp_err_t handler_post_wifi_connect(httpd_req_t *req)
 {
+    char token[33]{};
+    if(!commissioning_token(req,token))return commissioning_denied(req);
     char *body = read_req_body(req);
     if (!body) {
         return send_json_response(req, 400, "{\"error\":\"missing body\"}");
@@ -566,6 +568,7 @@ static esp_err_t handler_post_wifi_connect(httpd_req_t *req)
     const char *ssid = j_ssid->valuestring;
     const char *pass = (j_pass && cJSON_IsString(j_pass)) ? j_pass->valuestring : "";
 
+    if(!ciq::commissioning_authorized(token)){cJSON_Delete(root);return commissioning_denied(req);}
     wifi_connect_sta(ssid, pass);
     cJSON_Delete(root);
     return send_json_response(req, 200, "{\"ok\":true,\"message\":\"connecting\"}");
