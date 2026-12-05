@@ -39,6 +39,22 @@ typedef struct {
     uint64_t announced_ms;
     bool address_known;
 } zb_discovered_t;
+// Field order: relay, voltage, current, active power, cumulative energy.
+typedef struct {
+    bool known;
+    int64_t raw;
+    uint64_t sample_ms;
+    uint32_t multiplier,divisor;
+    double value; // NaN if unavailable/stale/unscaled
+} zb_meter_field_t;
+typedef struct {
+    uint8_t ieee[8];
+    bool address_known,model_verified;
+    char manufacturer[33],model[33];
+    uint64_t now_ms;
+    zb_meter_field_t fields[5];
+} zb_metering_t;
+bool zigbee_coord_metering(unsigned index,zb_metering_t* out,unsigned* total);
 unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned limit,unsigned* total);
 void            zigbee_coord_init(void);
 void            zigbee_coord_permit_join(switch_id_t slot, uint8_t duration_s);
