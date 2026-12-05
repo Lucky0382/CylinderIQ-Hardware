@@ -21,6 +21,7 @@
 #include "wifi_ap.h"
 #include "buttons.h"
 #include "research/archive_runtime.hpp"
+#include "research/raw_archive.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -106,6 +107,7 @@ extern "C" void app_main(void)
     ble_server_init();
 
     ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
+    ciq::raw_archive_init();
     http_server_start();
 
     // ── 7. Hardware Commissioning Buttons ─────────────────────
