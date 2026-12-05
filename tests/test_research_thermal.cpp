@@ -43,7 +43,7 @@ int main() {
     assert(!r.held && r.phase==Phase::idle && std::fabs(r.displayed.litres-120.0*13/28)<1e-9);
     r=gate.update(24000,true,true,sample(24000)); assert(r.held);
     r=gate.update(25000,true,false,sample(25000)); assert(r.held);
-    r=gate.update(26000,true,true,sample(26000)); assert(r.held && r.displayed.litres==56);
+    r=gate.update(26000,true,true,sample(26000)); assert(r.held && std::fabs(r.displayed.litres-120.0*13/28)<1e-9);
     r=gate.update(27000,false,false,sample(27000)); assert(!r.displayed.valid);
     r=gate.update(28000,true,false,sample(28000)); assert(r.phase==Phase::settling);
     r=gate.update(32000,true,false,sample(28000)); assert(!r.raw.valid && !r.displayed.valid);
