@@ -35,7 +35,7 @@ inline bool parse_tap_record(const char* text,TapEventRecord& r){
 enum class TapAccept {fresh,duplicate,conflict,invalid,missing_parent,full};
 class TapEventLedger {
 public:
-    static constexpr size_t capacity=128;
+    static constexpr size_t capacity=4096;
     size_t count()const{return count_;}
     const TapEventRecord* at(size_t i)const{return i<count_?&records_[i]:nullptr;}
     TapAccept check(const TapEventRecord& r)const{

@@ -18,6 +18,7 @@
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
 #include "research/tap_event_store.hpp"
+#include "research/tap_event_ledger.hpp"
 #include "esp_timer.h"
 #include <memory>
 #include <new>
@@ -667,7 +668,7 @@ static esp_err_t handler_diagnostics_c6(httpd_req_t* req){
 }
 
 static esp_err_t handler_tap_event_page(httpd_req_t* req){
-    unsigned after=0,limit=16;char query[96]{},value[20]{};
+    unsigned after=0,limit=16;char query[128]{},value[20]{},ledger_id[33]{};
     if(httpd_req_get_url_query_len(req)){
         if(httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK)return send_json_response(req,400,"{}");
         const auto parse=[&](const char* key,unsigned& out,unsigned max){
@@ -680,9 +681,14 @@ static esp_err_t handler_tap_event_page(httpd_req_t* req){
             }
             out=v;return true;
         };
-        if(!parse("after",after,128)||!parse("limit",limit,16)||!limit)return send_json_response(req,400,"{}");
+        if(!parse("after",after,ciq::TapEventLedger::capacity)||!parse("limit",limit,16)||!limit)return send_json_response(req,400,"{}");
     }
-    auto* obj=ciq::tap_event_page(after,limit);
+    if(httpd_req_get_url_query_len(req)){
+        const auto e=httpd_query_key_value(query,"ledger_id",ledger_id,sizeof(ledger_id));
+        if(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND)return send_json_response(req,400,"{}");
+        if(e==ESP_OK&&std::strlen(ledger_id)!=32)return send_json_response(req,400,"{}");
+    }
+    auto* obj=ciq::tap_event_page(ledger_id,after,limit);
     if(!obj)return send_json_response(req,503,"{}");
     int status=cJSON_IsTrue(cJSON_GetObjectItem(obj,"cursor_valid"))?200:409;
     char* body=cJSON_PrintUnformatted(obj);cJSON_Delete(obj);

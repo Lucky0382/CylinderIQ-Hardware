@@ -26,6 +26,7 @@
 #include "research/ota_core.hpp"
 #include "research/ota_service.hpp"
 #include "research/diagnostics.hpp"
+#include "research/tap_event_store.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -114,6 +115,7 @@ extern "C" void app_main(void)
     // NimBLE host task is started internally by ble_server_init().
     ble_server_init();
 
+    ciq::tap_event_init(); // allocate persistent event index before raw archives
     ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
     ciq::raw_archive_init();
     // Start the response receiver before exposing any commissioning requests.

@@ -77,7 +77,6 @@ void uart_bridge_init(void)
     ESP_ERROR_CHECK(uart_driver_install(UART_BRIDGE_PORT,
                                         UART_BRIDGE_BUF, 0,
                                         0, NULL, 0));
-    ciq::tap_event_init();
     ESP_LOGI(TAG, "UART1 TX=%d RX=%d @ %d baud", UART_BRIDGE_TX_PIN, UART_BRIDGE_RX_PIN, UART_BRIDGE_BAUD);
 }
 

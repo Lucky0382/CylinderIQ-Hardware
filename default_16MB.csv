@@ -1,7 +1,9 @@
-# OTA v1: preserve NVS and PHY offsets; factory region becomes two app slots.
+# Research OTA v2; preserve default NVS, PHY and otadata offsets.
 # Name, Type, SubType, Offset, Size, Flags
 nvs, data, nvs, 0x9000, 0x6000,
 phy_init, data, phy, 0xf000, 0x1000,
-ota_0, app, ota_0, 0x10000, 0x7e0000,
-ota_1, app, ota_1, 0x7f0000, 0x7e0000,
+ota_0, app, ota_0, 0x10000, 0x400000,
+ota_1, app, ota_1, 0x410000, 0x400000,
+iq_events, data, nvs, 0x810000, 0x100000,
+iq_spool, data, 0x40, 0x910000, 0x600000,
 otadata, data, ota, 0xfd0000, 0x2000,
