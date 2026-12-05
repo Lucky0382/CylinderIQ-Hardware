@@ -622,6 +622,11 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/ota/activate", .method = HTTP_POST, .handler = ciq::ota_activate_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/confirm", .method = HTTP_POST, .handler = ciq::ota_confirm_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/discard", .method = HTTP_POST, .handler = ciq::ota_discard_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/c6/status", .method = HTTP_GET, .handler = ciq::ota_c6_status_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/c6/upload", .method = HTTP_POST, .handler = ciq::ota_c6_upload_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/c6/activate", .method = HTTP_POST, .handler = ciq::ota_c6_activate_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/c6/confirm", .method = HTTP_POST, .handler = ciq::ota_c6_confirm_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/c6/discard", .method = HTTP_POST, .handler = ciq::ota_c6_discard_handler, .user_ctx = NULL },
     // Web Dashboard (GET / and GET /index.html)
     { .uri = "/",                  .method = HTTP_GET,  .handler = handler_get_dashboard,           .user_ctx = NULL },
     { .uri = "/index.html",        .method = HTTP_GET,  .handler = handler_get_dashboard,           .user_ctx = NULL },
