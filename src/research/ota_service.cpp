@@ -1,5 +1,9 @@
 #include "ota_service.hpp"
 #include "ota_core.hpp"
+#include "ota_uart_wire.hpp"
+#include "uart_bridge.h"
+#include <cmath>
+#include <new>
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -146,4 +150,146 @@ esp_err_t ota_discard_handler(httpd_req_t* req){
     if(!authorize(req,4,writer.length(),writer.digest()))return reply(req,"403 Forbidden","{\"error\":\"authorization\"}");
     writer.abort();return reply(req,"200 OK","{\"discarded\":true}");
 }
+
+namespace {
+using Json=std::unique_ptr<cJSON,decltype(&cJSON_Delete)>;
+using Text=std::unique_ptr<char,decltype(&free)>;
+Json c6_call(const char* method,const char* path,const char* body,int& status,bool retry=false){
+    char* response=nullptr;
+    bool received=uart_bridge_ota_c6(method,path,body,&status,&response);
+    if(!received&&retry){
+        free(response);response=nullptr;
+        received=uart_bridge_ota_c6(method,path,body,&status,&response);
+    }
+    Text owned(response,free);
+    if(!received||!response){status=504;return Json(nullptr,cJSON_Delete);}
+    Json parsed(cJSON_ParseWithOpts(response,nullptr,1),cJSON_Delete);
+    if(!cJSON_IsObject(parsed.get())){status=502;return Json(nullptr,cJSON_Delete);}
+    return parsed;
+}
+cJSON* field(const Json& obj,const char* name){return cJSON_GetObjectItemCaseSensitive(obj.get(),name);}
+bool flag(const Json& obj,const char* name){return cJSON_IsTrue(field(obj,name));}
+bool number(const Json& obj,const char* name,uint32_t& out){
+    const auto* x=field(obj,name);
+    if(!cJSON_IsNumber(x)||!std::isfinite(x->valuedouble)||x->valuedouble<0||
+        x->valuedouble>UINT32_MAX||std::floor(x->valuedouble)!=x->valuedouble)return false;
+    out=static_cast<uint32_t>(x->valuedouble);return true;
+}
+Json c6_status(){
+    int status=503;auto obj=c6_call("GET","/research/ota/status","",status);
+    const auto* target=field(obj,"target");
+    if(status!=200||!cJSON_IsString(target)||strcmp(target->valuestring,"ciq-c6"))return Json(nullptr,cJSON_Delete);
+    return obj;
+}
+bool progress_call(const char* path,const char* body,uint32_t next){
+    int status=503;auto response=c6_call("POST",path,body,status,true);
+    uint32_t observed=0;
+    return status==200&&number(response,"next",observed)&&observed==next;
+}
+void c6_abort(const char* id){
+    int status=503;auto response=c6_call("POST","/research/ota/discard",id,status,true);
+    if(status!=200)ESP_LOGW(TAG,"C6 transfer cleanup not confirmed; inspect remote status");
+}
+bool c6_manifest(const Json& state,iqota::Session& id,uint32_t& length,Digest& digest){
+    const auto* s=field(state,"session");const auto* d=field(state,"staged_sha256");
+    return cJSON_IsString(s)&&iqota::parse_session(s->valuestring,id)&&
+        cJSON_IsString(d)&&unhex(d->valuestring,digest.data(),digest.size())&&
+        number(state,"staged_bytes",length)&&length>=256;
+}
+esp_err_t json_reply(httpd_req_t* req,const Json& obj){
+    Text body(cJSON_PrintUnformatted(obj.get()),free);
+    return body?reply(req,"200 OK",body.get()):reply(req,"503 Service Unavailable","{}");
+}
+}
+esp_err_t ota_c6_status_handler(httpd_req_t* req){
+    auto state=c6_status();
+    if(!state)return reply(req,"503 Service Unavailable","{\"error\":\"c6_unavailable\"}");
+    char challenge[33];hex(nonce.data(),nonce.size(),challenge);
+    const bool available=ready&&!restarting&&flag(state,"ready");
+    cJSON_DeleteItemFromObjectCaseSensitive(state.get(),"ready");
+    cJSON_AddBoolToObject(state.get(),"ready",available);
+    cJSON_AddStringToObject(state.get(),"challenge",challenge);
+    return json_reply(req,state);
+}
+esp_err_t ota_c6_upload_handler(httpd_req_t* req){
+    Digest digest{};
+    if(req->content_len<256||req->content_len>UINT32_MAX||!header_digest(req,"X-CIQ-SHA256",digest))
+        return reject(req,"400 Bad Request","{\"error\":\"invalid_manifest\"}");
+    if(!authorize(req,11,req->content_len,digest))return reject(req,"403 Forbidden","{\"error\":\"authorization\"}");
+    if(iqota::trial_pending()||writer.staged())return reject(req,"409 Conflict","{\"error\":\"s3_update_pending\"}");
+    auto state=c6_status();
+    if(!state)return reject(req,"503 Service Unavailable","{\"error\":\"c6_unavailable\"}");
+    uint32_t capacity=0;
+    if(!number(state,"max_bytes",capacity)||req->content_len>capacity)
+        return reject(req,"413 Payload Too Large","{\"error\":\"image_too_large\"}");
+    if(!flag(state,"ready")||flag(state,"active")||flag(state,"staged")||flag(state,"trial_pending"))
+        return reject(req,"409 Conflict","{\"error\":\"c6_update_pending\"}");
+    iqota::Begin manifest;manifest.length=static_cast<uint32_t>(req->content_len);manifest.digest=digest;
+    do{esp_fill_random(manifest.id.data(),manifest.id.size());}while(!iqota::session_valid(manifest.id));
+    char id[33];iqota::encode_hex(manifest.id.data(),manifest.id.size(),id);
+    auto begin=iqota::encode_begin(manifest);
+    Buffer buffer(static_cast<uint8_t*>(heap_caps_malloc(iqota::chunk_max,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)),free);
+    std::unique_ptr<iqota::ChunkText> frame(new(std::nothrow) iqota::ChunkText);
+    if(!buffer||!frame)return reject(req,"503 Service Unavailable","{\"error\":\"memory\"}");
+    if(!progress_call("/research/ota/begin",begin.data(),0)){
+        c6_abort(id);return reject(req,"502 Bad Gateway","{\"error\":\"c6_begin\"}");
+    }
+    const int64_t deadline=esp_timer_get_time()+180000000;
+    uint32_t offset=0;
+    while(offset<manifest.length){
+        if(esp_timer_get_time()>deadline){c6_abort(id);return reject(req,"408 Request Timeout","{\"error\":\"upload_timeout\"}");}
+        const size_t remaining=manifest.length-offset;
+        const size_t want=remaining<iqota::chunk_max?remaining:iqota::chunk_max;
+        // Coalesce short socket reads into bounded UART chunks.
+        size_t got=0;
+        while(got<want){
+            if(esp_timer_get_time()>deadline){c6_abort(id);return reject(req,"408 Request Timeout","{\"error\":\"upload_timeout\"}");}
+            const int n=httpd_req_recv(req,reinterpret_cast<char*>(buffer.get()+got),want-got);
+            if(n<=0){c6_abort(id);return reject(req,"400 Bad Request","{\"error\":\"upload_interrupted\"}");}
+            got+=static_cast<size_t>(n);
+        }
+        if(!iqota::encode_chunk(manifest.id,offset,buffer.get(),got,*frame)||
+           !progress_call("/research/ota/chunk",frame->data(),offset+static_cast<uint32_t>(got))){
+            c6_abort(id);return reject(req,"502 Bad Gateway","{\"error\":\"c6_chunk\"}");
+        }
+        offset+=static_cast<uint32_t>(got);
+        vTaskDelay(1);
+    }
+    if(!progress_call("/research/ota/finish",id,manifest.length)){
+        c6_abort(id);return reply(req,"502 Bad Gateway","{\"error\":\"c6_image_verification\"}");
+    }
+    state=c6_status();iqota::Session observed{};uint32_t length=0;Digest check{};
+    if(!flag(state,"staged")||!c6_manifest(state,observed,length,check)||observed!=manifest.id||
+       length!=manifest.length||check!=digest){
+        c6_abort(id);return reply(req,"502 Bad Gateway","{\"error\":\"c6_stage_unconfirmed\"}");
+    }
+    return reply(req,"200 OK","{\"target\":\"ciq-c6\",\"staged\":true,\"rebooted\":false}");
+}
+namespace {
+esp_err_t c6_action(httpd_req_t* req,uint8_t action,const char* path){
+    if(req->content_len)return reject(req,"400 Bad Request","{\"error\":\"empty_body_required\"}");
+    auto state=c6_status();
+    if(!state)return reply(req,"503 Service Unavailable","{\"error\":\"c6_unavailable\"}");
+    iqota::Session id{};Digest digest{};uint32_t length=0;char body[33]{};
+    if(action==13){
+        if(!flag(state,"trial_pending"))return reply(req,"409 Conflict","{\"error\":\"not_pending\"}");
+    }else{
+        if((action==12&&!flag(state,"staged"))||
+           (action==14&&!flag(state,"staged")&&!flag(state,"active"))||
+           !c6_manifest(state,id,length,digest))
+            return reply(req,"409 Conflict","{\"error\":\"no_transfer\"}");
+        iqota::encode_hex(id.data(),id.size(),body);
+    }
+    if(!authorize(req,action,length,digest))return reply(req,"403 Forbidden","{\"error\":\"authorization\"}");
+    if(action==12&&(iqota::trial_pending()||writer.staged()))return reply(req,"409 Conflict","{\"error\":\"s3_update_pending\"}");
+    int status=503;auto response=c6_call("POST",path,body,status);
+    // No blind retry of activation/confirmation; a timeout has an unknown outcome.
+    if(status!=200||!response)return reply(req,"502 Bad Gateway","{\"error\":\"c6_action_unconfirmed\",\"inspect_status\":true}");
+    return json_reply(req,response);
+}
+}
+esp_err_t ota_c6_activate_handler(httpd_req_t* req){return c6_action(req,12,"/research/ota/activate");}
+esp_err_t ota_c6_confirm_handler(httpd_req_t* req){return c6_action(req,13,"/research/ota/confirm");}
+esp_err_t ota_c6_discard_handler(httpd_req_t* req){return c6_action(req,14,"/research/ota/discard");}
+
 }
