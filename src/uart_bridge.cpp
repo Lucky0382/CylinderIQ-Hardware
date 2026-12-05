@@ -224,7 +224,7 @@ void uart_bridge_push_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(5000));
 
         calc_result_t r = calc_get();
-        if (!r.valid) continue;
+        // Publish unavailable values as JSON null; do not retain old valid telemetry.
 
         // {"type":"push","sensors":{...}}
         cJSON *root    = cJSON_CreateObject();
@@ -262,6 +262,13 @@ bool uart_bridge_request_c6(const char *method,
                             int        *out_status,
                             char      **out_body)
 {
+    // Interim monitoring-only build: no actuator or pairing commands through legacy transport.
+    // This is a temporary commissioning restriction, not a thermal safety algorithm.
+    if (!method || strcmp(method,"GET")!=0) {
+        *out_status=503;
+        *out_body=strdup("{\"ok\":false,\"error\":\"monitor_only\"}");
+        return false;
+    }
     if (!s_c6_req_mutex) {
         *out_status = 503;
         *out_body = NULL;
