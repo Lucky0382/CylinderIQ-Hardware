@@ -720,7 +720,29 @@ static esp_err_t handler_clock_archive(httpd_req_t* req){
     httpd_resp_set_hdr(req,"Cache-Control","no-store");
     const auto e=send_json_response(req,body?status:503,body);free(body);return e;
 }
+static esp_err_t handler_clock_align(httpd_req_t* req){
+    char query[192]{},boot[33]{},ieee[17]{},value[24]{};
+    if(httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK)return send_json_response(req,400,"{}");
+    auto parse=[&](const char* key,uint64_t& out){
+        if(httpd_query_key_value(query,key,value,sizeof(value))!=ESP_OK||!value[0])return false;
+        uint64_t n=0;for(const char* p=value;*p;++p){if(*p<'0'||*p>'9'||n>(UINT64_MAX-unsigned(*p-'0'))/10)return false;n=n*10+unsigned(*p-'0');}
+        out=n;return true;
+    };
+    uint64_t remote_boot=0,remote_ms=0;
+    if(httpd_query_key_value(query,"boot_id",boot,sizeof(boot))!=ESP_OK||std::strlen(boot)!=32||
+       !parse("remote_boot",remote_boot)||!remote_boot||!parse("remote_ms",remote_ms)||remote_ms>uint64_t(INT64_MAX)/2)
+        return send_json_response(req,400,"{}");
+    auto hex=[](const char* str){for(const char* p=str;*p;++p)if(!((*p>='0'&&*p<='9')||(*p>='a'&&*p<='f')))return false;return true;};
+    const auto e=httpd_query_key_value(query,"ieee_wire",ieee,sizeof(ieee));
+    if(!hex(boot)||(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND)||(e==ESP_OK&&(std::strlen(ieee)!=16||!hex(ieee))))return send_json_response(req,400,"{}");
+    auto* o=ciq::clock_alignment_json(boot,ieee,remote_boot,remote_ms);
+    if(!o)return send_json_response(req,503,"{}");
+    char* body=cJSON_PrintUnformatted(o);cJSON_Delete(o);
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    const auto result=send_json_response(req,body?200:503,body);free(body);return result;
+}
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/clock/align", .method = HTTP_GET, .handler = handler_clock_align, .user_ctx = NULL },
     { .uri = "/api/v1/clock/page", .method = HTTP_GET, .handler = handler_clock_archive, .user_ctx = NULL },
     { .uri = "/api/v1/tap/raw/page", .method = HTTP_GET, .handler = handler_clock_archive, .user_ctx = reinterpret_cast<void*>(1) },
     { .uri = "/api/v1/research/events", .method = HTTP_GET, .handler = handler_tap_event_page, .user_ctx = NULL },

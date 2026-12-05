@@ -86,6 +86,45 @@ void clock_archive_init(){
     if(!ring){heap_caps_free(storage);return;}
     if(xTaskCreate(worker,"clock_probe",4096,nullptr,2,nullptr)!=pdPASS){delete ring;ring=nullptr;heap_caps_free(storage);}
 }
+Alignment clock_align(const char* s3_boot,const char* ieee,uint64_t remote_boot,uint64_t remote_ms){
+    AlignmentBuilder builder(remote_ms);
+    if(!mutex||!ring||!remote_boot||!s3_boot||std::strcmp(s3_boot,boot_id)!=0||!ieee)return builder.result();
+    xSemaphoreTake(mutex,portMAX_DELAY);
+    if(ring->oldest()){
+        uint64_t after=ring->oldest()-1;
+        Ring::Entry e{};
+        for(size_t i=0;i<capacity;++i){
+            const auto page=ring->read(after,&e,1);if(!page.valid||!page.count)break;
+            const auto& a=e.value;
+            if(a.remote_boot==remote_boot&&std::strcmp(a.ieee_wire,ieee)==0)builder.add(e.seq,a.times);
+            after=page.next_cursor;
+        }
+    }
+    xSemaphoreGive(mutex);
+    return builder.result();
+}
+cJSON* clock_alignment_json(const char* s3_boot,const char* ieee,uint64_t remote_boot,uint64_t remote_ms){
+    const auto a=clock_align(s3_boot,ieee,remote_boot,remote_ms);
+    auto* o=cJSON_CreateObject();if(!o)return nullptr;
+    cJSON_AddNumberToObject(o,"v",1);cJSON_AddStringToObject(o,"boot_id",s3_boot?s3_boot:"");
+    cJSON_AddStringToObject(o,"target",ieee&&*ieee?"tapiq":"ciq-c6");
+    if(ieee&&*ieee)cJSON_AddStringToObject(o,"ieee_wire",ieee);else cJSON_AddNullToObject(o,"ieee_wire");
+    ciqdiag::add_u64(o,"remote_boot",remote_boot);ciqdiag::add_u64(o,"remote_ms",remote_ms);
+    cJSON_AddStringToObject(o,"quality",alignment_quality(a.quality));
+    cJSON_AddBoolToObject(o,"valid",a.quality==AlignmentQuality::valid);
+    cJSON_AddNumberToObject(o,"matched",a.matched);cJSON_AddNumberToObject(o,"used",a.used);
+    cJSON_AddNumberToObject(o,"assumed_drift_ppm",clock_assumed_drift_ppm);
+    cJSON_AddNumberToObject(o,"max_anchor_age_ms",clock_max_anchor_age_ms);
+    cJSON_AddNumberToObject(o,"max_uncertainty_ms",clock_max_uncertainty_ms);
+    if(a.used){ciqdiag::add_u64(o,"nearest_age_ms",a.nearest_age_ms);ciqdiag::add_u64(o,"first_anchor_seq",a.first_seq);ciqdiag::add_u64(o,"last_anchor_seq",a.last_seq);}
+    if(a.quality==AlignmentQuality::valid||a.quality==AlignmentQuality::uncertain){
+        ciqdiag::add_u64(o,"min_s3_ms",a.min_s3_ms);ciqdiag::add_u64(o,"max_s3_ms",a.max_s3_ms);
+        ciqdiag::add_u64(o,"estimate_s3_ms",a.estimate_s3_ms);ciqdiag::add_u64(o,"uncertainty_ms",a.uncertainty_ms);
+        signed_string(o,"min_offset_ms",a.min_offset_ms);signed_string(o,"max_offset_ms",a.max_offset_ms);
+        if(a.drift_known){cJSON_AddNumberToObject(o,"drift_min_ppm",a.drift_min_ppm);cJSON_AddNumberToObject(o,"drift_max_ppm",a.drift_max_ppm);cJSON_AddNumberToObject(o,"drift_estimate_ppm",a.drift_estimate_ppm);}
+    }
+    return o;
+}
 cJSON* clock_archive_page(const char* boot,uint64_t after,unsigned limit){
     if(!mutex||!ring||!limit||limit>16)return nullptr;
     Ring::Entry entries[16];Ring::Page page{};uint64_t f=0,r=0,s=0;
