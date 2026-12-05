@@ -10,6 +10,7 @@
 #include "web_dashboard.h"
 #include "research/sensor_runtime.hpp"
 #include "research/archive_runtime.hpp"
+#include "research/raw_archive.hpp"
 #include "esp_timer.h"
 #include <memory>
 #include <new>
@@ -203,6 +204,81 @@ static esp_err_t handler_archive_page(httpd_req_t* req) {
     cJSON_AddNumberToObject(root,"record_count",page.count);
     return send_archive_json(req,200,root);
 }
+
+static esp_err_t handler_raw_archive_info(httpd_req_t* req) {
+    auto* root=archive_metadata(ciq::raw_archive_info());
+    if(root)cJSON_AddStringToObject(root,"stream","raw_sensor");
+    return send_archive_json(req,200,root);
+}
+static esp_err_t handler_raw_archive_page(httpd_req_t* req) {
+    char query[128]{},boot[33]{},cursor[24]{},limit_text[8]{};
+    uint64_t after=0,limit=16;
+    const auto n=httpd_req_get_url_query_len(req);
+    if(n) {
+        if(n>=sizeof(query)||httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK)
+            return send_json_response(req,400,"{\"error\":\"invalid query\"}");
+        auto get=[&](const char* k,char* dest,size_t size) {
+            return httpd_query_key_value(query,k,dest,size);
+        };
+        auto e=get("boot_id",boot,sizeof(boot));
+        if(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND)return send_json_response(req,400,"{\"error\":\"invalid boot_id\"}");
+        e=get("after",cursor,sizeof(cursor));
+        if((e==ESP_OK&&!parse_u64(cursor,after))||(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND))
+            return send_json_response(req,400,"{\"error\":\"invalid cursor\"}");
+        e=get("limit",limit_text,sizeof(limit_text));
+        if((e==ESP_OK&&!parse_u64(limit_text,limit))||(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND))
+            return send_json_response(req,400,"{\"error\":\"invalid limit\"}");
+    }
+    if(!limit||limit>ciq::archive_page_limit)
+        return send_json_response(req,400,"{\"error\":\"limit must be 1 to 32\"}");
+    std::unique_ptr<ciq::RawRing::Entry[]> entries(new(std::nothrow) ciq::RawRing::Entry[limit]);
+    if(!entries)return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    ciq::ArchiveInfo info;ciq::RawRing::Page page;
+    const auto status=ciq::raw_archive_read(boot,after,entries.get(),static_cast<size_t>(limit),info,page);
+    if(status==ciq::ArchiveRead::unavailable||status==ciq::ArchiveRead::busy)
+        return send_json_response(req,503,"{\"error\":\"archive unavailable or busy\"}");
+    auto* root=archive_metadata(info);
+    if(!root)return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    if(status!=ciq::ArchiveRead::ok){
+        cJSON_AddStringToObject(root,"error",status==ciq::ArchiveRead::wrong_boot?"boot_changed":"invalid_cursor");
+        return send_archive_json(req,409,root);
+    }
+    cJSON_AddStringToObject(root,"stream","raw_sensor");
+    add_u64(root,"lost",page.lost);add_u64(root,"next_cursor",page.next_cursor);
+    cJSON_AddBoolToObject(root,"more",page.next_cursor<page.newest);
+    auto* array=cJSON_AddArrayToObject(root,"records");
+    if(!array){cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");}
+    for(size_t i=0;i<page.count;++i){
+        const auto& entry=entries[i];const auto& r=entry.value;
+        auto* o=cJSON_CreateObject();
+        if(!o){cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");}
+        cJSON_AddItemToArray(array,o);
+        char rom[17];
+        for(size_t j=0;j<8;++j)snprintf(rom+j*2,3,"%02X",static_cast<unsigned>(r.rom[j]));
+        // Fail the whole page if any required field cannot be allocated.
+        char seq[24],conversion[24],read[24];
+        snprintf(seq,sizeof(seq),"%llu",static_cast<unsigned long long>(entry.seq));
+        snprintf(conversion,sizeof(conversion),"%llu",static_cast<unsigned long long>(r.conversion_ms));
+        snprintf(read,sizeof(read),"%llu",static_cast<unsigned long long>(r.read_ms));
+        if(!cJSON_AddStringToObject(o,"seq",seq)||
+           !cJSON_AddStringToObject(o,"conversion_ms",conversion)||
+           !cJSON_AddStringToObject(o,"read_ms",read)||
+           !cJSON_AddStringToObject(o,"rom",rom)||
+           !cJSON_AddNumberToObject(o,"sensor_revision",r.sensor_revision)||
+           !cJSON_AddNumberToObject(o,"role",r.role)||
+           !cJSON_AddNumberToObject(o,"interval_ms",r.interval_ms)||
+           !cJSON_AddNumberToObject(o,"quality",static_cast<unsigned>(r.quality))||
+           !cJSON_AddNumberToObject(o,"flags",r.flags)||
+           !cJSON_AddNumberToObject(o,"offset_c",r.offset_c)||
+           !(r.quality==ciq::RawQuality::valid?cJSON_AddNumberToObject(o,"raw_c",r.raw_c):cJSON_AddNullToObject(o,"raw_c"))) {
+            cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+        }
+    }
+    // Never advance a tablet cursor over a partially serialized page.
+    cJSON_AddNumberToObject(root,"record_count",page.count);
+    return send_archive_json(req,200,root);
+}
+
 
 // Research sensor inventory (LAN HTTP only, read-only).
 // Paginated to keep JSON response and heap bounded. No mutation is exposed here.
@@ -415,6 +491,8 @@ static const httpd_uri_t s_routes[] = {
     // V1 ESPHome compatibility (wildcard)
     { .uri = "/sensor/*",          .method = HTTP_GET,  .handler = handler_sensor_v1,               .user_ctx = NULL },
 
+    { .uri = "/api/v1/raw/info", .method = HTTP_GET, .handler = handler_raw_archive_info, .user_ctx = NULL },
+    { .uri = "/api/v1/raw/page", .method = HTTP_GET, .handler = handler_raw_archive_page, .user_ctx = NULL },
     { .uri = "/api/v1/archive/info", .method = HTTP_GET, .handler = handler_archive_info, .user_ctx = NULL },
     { .uri = "/api/v1/archive/page", .method = HTTP_GET, .handler = handler_archive_page, .user_ctx = NULL },
     { .uri = "/api/v1/sensors", .method = HTTP_GET, .handler = handler_get_research_sensors, .user_ctx = NULL },
