@@ -23,6 +23,7 @@
 #include "research/device_roles.hpp"
 #include "research/metering.hpp"
 #include "research/report_plan.hpp"
+#include "research/tapiq_runtime.hpp"
 #include "esp_zigbee_attribute.h"
 #include "esp_zigbee_cluster.h"
 #include "esp_zigbee_endpoint.h"
@@ -73,6 +74,7 @@ static ciq::DeviceInventory s_inventory;
 static ciq::ImmersionRoles s_roles;
 static bool s_roles_storage_ok=false;
 static ciq::MeterState s_meters[32];
+static ciq::TapReceiver s_tapiq[32];
 static ciq::SetupProgress s_setup[32];
 static constexpr ciq::ReportingPlan s_reporting{};
 static uint64_t s_last_identity[32]{};
@@ -286,8 +288,59 @@ static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8
     }
     xSemaphoreGive(s_state_mutex);
 }
+static bool tapiq_model_verified(size_t i) {
+    return strcmp(s_meters[i].manufacturer,"Freeman")==0&&
+           strcmp(s_meters[i].model,"TapIQ-Research")==0;
+}
+static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t& m) {
+    if(m.info.status!=ESP_ZB_ZCL_STATUS_SUCCESS||m.info.cluster!=tapiq::sample_cluster||
+       m.info.src_endpoint!=1||m.info.dst_endpoint!=COORD_ENDPOINT||
+       m.info.src_address.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT||
+       !m.data.value||m.data.size<2||m.data.size>62)return ESP_ERR_INVALID_ARG;
+    const auto* bytes=static_cast<const uint8_t*>(m.data.value);
+    if(size_t(bytes[0])+1!=m.data.size)return ESP_ERR_INVALID_ARG;
+    const auto command=m.info.command.id;
+    tapiq::SamplePart sample{};tapiq::WireAmbient ambient{};tapiq::WireEvent event{};
+    const bool decoded=command==tapiq::sample_command?tapiq::decode_sample(bytes+1,bytes[0],sample):
+        command==tapiq::ambient_command?tapiq::decode_ambient(bytes+1,bytes[0],ambient):
+        command==2?tapiq::decode_event(bytes+1,bytes[0],event):false;
+    if(!decoded)return ESP_ERR_INVALID_ARG;
+    const auto addr=m.info.src_address.u.short_addr;
+    if(!addr||addr>=0xfff8)return ESP_ERR_INVALID_ARG;
+    ciq::Ieee ieee{};esp_zb_ieee_address_by_short(addr,ieee.data());
+    if(!ciq::valid_ieee(ieee))return ESP_ERR_INVALID_ARG;
+    const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    bool accepted=false;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    for(size_t i=0;i<s_inventory.count();++i){
+        const auto& d=*s_inventory.at(i);
+        if(d.address_known&&d.address==addr&&d.ieee==ieee&&tapiq_model_verified(i)){
+            accepted=command==tapiq::sample_command?s_tapiq[i].sample(sample,now):
+                     command==tapiq::ambient_command?s_tapiq[i].ambient(ambient,now):
+                     s_tapiq[i].event(event,now);
+            break;
+        }
+    }
+    xSemaphoreGive(s_state_mutex);
+    // Deliberately no application ACK until the S3 commits the durable record.
+    return accepted?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+bool ciq::tap_device_snapshot(unsigned index,ciq::TapDeviceSnapshot& out,unsigned& total){
+    if(!s_state_mutex)return false;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    total=static_cast<unsigned>(s_inventory.count());
+    if(index>=total){xSemaphoreGive(s_state_mutex);return false;}
+    const auto& d=*s_inventory.at(index);out={};
+    out.ieee=d.ieee;out.address_known=d.address_known;
+    out.model_verified=tapiq_model_verified(index);
+    out.now_ms=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    if(out.model_verified)out.data=s_tapiq[index].snapshot();
+    xSemaphoreGive(s_state_mutex);return true;
+}
 static esp_err_t research_zcl_action(esp_zb_core_action_callback_id_t id,const void* message) {
     if(!message)return ESP_ERR_INVALID_ARG;
+    if(id==ESP_ZB_CORE_CMD_CUSTOM_CLUSTER_REQ_CB_ID||id==ESP_ZB_CORE_CMD_CUSTOM_CLUSTER_RESP_CB_ID)
+        return accept_tapiq(*static_cast<const esp_zb_zcl_custom_cluster_command_message_t*>(message));
     if(id==ESP_ZB_CORE_REPORT_ATTR_CB_ID) {
         const auto& m=*static_cast<const esp_zb_zcl_report_attr_message_t*>(message);
         if(m.status==ESP_ZB_ZCL_STATUS_SUCCESS)
@@ -670,6 +723,8 @@ static void zigbee_task(void *arg)
         esp_zb_zcl_attr_list_create(ciq::zcl_onoff),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_metering_cluster(clusters,
         esp_zb_zcl_attr_list_create(ciq::zcl_meter),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_custom_cluster(clusters,
+        esp_zb_zcl_attr_list_create(tapiq::sample_cluster),ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
     esp_zb_endpoint_config_t ep{};
     ep.endpoint=COORD_ENDPOINT;ep.app_profile_id=0x0104;
     ep.app_device_id=0x0005; // preserve HA profile; gateway endpoint type set by API
