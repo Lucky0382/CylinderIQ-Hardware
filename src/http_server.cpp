@@ -5,6 +5,7 @@
 
 #include "http_server.h"
 #include "api_handlers.h"
+#include "sensors.h"
 #include "uart_bridge.h"
 #include "wifi_ap.h"
 #include "web_dashboard.h"
