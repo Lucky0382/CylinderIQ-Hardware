@@ -109,6 +109,9 @@ extern "C" void app_main(void)
 
     ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
     ciq::raw_archive_init();
+    // Start the response receiver before exposing any commissioning requests.
+    const auto rx_ready=xTaskCreatePinnedToCore(uart_bridge_rx_task,"uart_rx",8192,nullptr,6,nullptr,1);
+    configASSERT(rx_ready==pdPASS);
     const auto commission_err=ciq::commissioning_init();
     if(commission_err!=ESP_OK)ESP_LOGE(TAG,"Commissioning disabled: %s",esp_err_to_name(commission_err));
     http_server_start();
@@ -128,12 +131,6 @@ extern "C" void app_main(void)
         calc_task, "calc",
         4096, NULL, 4,
         NULL, 0);
-
-    // uart_bridge_rx_task: high priority, must respond quickly to C6 requests
-    xTaskCreatePinnedToCore(
-        uart_bridge_rx_task, "uart_rx",
-        8192, NULL, 6,
-        NULL, 1);
 
     // uart_bridge_push_task: low priority periodic push to C6
     xTaskCreatePinnedToCore(
