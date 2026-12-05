@@ -3,6 +3,8 @@
 #include "recovery_profile.hpp"
 #include "fusion_candidate.hpp"
 #include "draw_energy_runtime.hpp"
+#include "energy_budget.hpp"
+#include "meter_archive.hpp"
 #include "tap_raw_archive.hpp"
 #include "flow_correlation_runtime.hpp"
 #include "tap_event_store.hpp"
@@ -12,6 +14,7 @@
 #include "nvs.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "freertos/semphr.h"
 #include <memory>
 #include <new>
@@ -407,6 +410,90 @@ cJSON* energy_request(const cJSON* body,int& status){
         const auto equivalent=h.valid?energy_equivalent_l(h.kwh,comparison_targets[i],h.mean_inlet_c):EnergyVolume{};
         if(equivalent.valid)cJSON_AddNumberToObject(item,"draw_energy_equivalent_l",equivalent.litres);else cJSON_AddNullToObject(item,"draw_energy_equivalent_l");
     }
+    status=200;return o;
+}
+cJSON* budget_request(const cJSON* body,int& status){
+    const char* keys[]={"meter","session_id","efficiency","daily_loss_kwh","initial_energy_kwh","reference_mc"};
+    int32_t index=0,reference=0;
+    auto range=[&](const char* key,ScenarioRange& out,double maximum){
+        const auto* x=field(body,key);if(!cJSON_IsArray(x)||cJSON_GetArraySize(x)!=3)return false;
+        double* values[]={&out.lo,&out.mid,&out.hi};
+        for(int i=0;i<3;++i){const auto* q=cJSON_GetArrayItem(x,i);if(!cJSON_IsNumber(q))return false;*values[i]=q->valuedouble;}
+        return range_valid(out,maximum);
+    };
+    if(!mutex||!sessions)return error(status,503,"calibration unavailable");
+    Guard guard;if(!storage_ok)return error(status,503,"calibration storage locked");
+    ScenarioRange eta,loss,initial;
+    if(!fields(body,keys,6)||!integer(body,"session_id",index,0,int32_t(count))||
+       !integer(body,"reference_mc",reference,-55000,125000)||!range("efficiency",eta,1)||
+       !range("daily_loss_kwh",loss,100))return error(status,400,"invalid budget assumptions");
+    const bool has_initial=!cJSON_IsNull(field(body,"initial_energy_kwh"));
+    if(has_initial&&!range("initial_energy_kwh",initial,1000))return error(status,400,"invalid initial energy scenario");
+    int meter_status=503;
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> meter(meter_interval_request(field(body,"meter"),meter_status),&cJSON_Delete);
+    if(!meter)return error(status,503,"meter unavailable");
+    if(meter_status!=200){status=meter_status;return meter.release();}
+    uint64_t a=0,b=0,c=0,d=0,start=0,stop=0;
+    auto* boot=field(meter.get(),"boot_id");auto* power=field(meter.get(),"combined_power_integral_kwh");
+    auto* inner=field(meter.get(),"combined_counter_inner_kwh");auto* outer=field(meter.get(),"combined_counter_outer_kwh");
+    if(!cJSON_IsString(boot)||!cJSON_IsTrue(field(meter.get(),"observed_stream_contiguous"))||
+       !cJSON_IsTrue(field(meter.get(),"receipt_clock_aligned"))||!u64(meter.get(),"start_s3_lo",a)||
+       !u64(meter.get(),"start_s3_hi",b)||!u64(meter.get(),"stop_s3_lo",c)||!u64(meter.get(),"stop_s3_hi",d)||
+       !u64(meter.get(),"start_c6_ms",start)||!u64(meter.get(),"stop_c6_ms",stop)||a>b||b>=c||c>d||
+       !cJSON_IsNumber(power)||!cJSON_IsNumber(inner)||!cJSON_IsNumber(outer)||
+       !std::isfinite(power->valuedouble)||!std::isfinite(inner->valuedouble)||!std::isfinite(outer->valuedouble)||
+       power->valuedouble<0||inner->valuedouble<0||outer->valuedouble<inner->valuedouble)
+        return error(status,409,"complete aligned power and counter evidence required");
+    ScenarioRange electrical{std::min(inner->valuedouble,power->valuedouble),power->valuedouble,std::max(outer->valuedouble,power->valuedouble)},draw{};
+    uint64_t ds=0,de=0;uint32_t revision=0;DrawHeat h{};
+    const Session* session=index?&sessions[index-1]:nullptr;
+    if(session){
+        const auto& l=session->lock;const auto& f=session->fusion;
+        if(!session->fusion_known||l.trial.path!=OutletPath::hot||!completed(l))return error(status,409,"completed hot fusion session required");
+        for(unsigned j=0;j<unsigned(index-1);++j)if((f.training_mask&(uint64_t(1)<<j))&&!completed(sessions[j].lock))
+            return error(status,409,"training invalidated");
+        char expected[33];ciqdiag::hex(l.trial.boot.data(),16,expected);
+        if(std::strcmp(expected,boot->valuestring)||f.flow_start<=b||f.flow_stop>=c)return error(status,409,"draw not contained in aligned interval");
+        ds=f.flow_start;de=f.flow_stop;revision=f.sensor_revision;
+        const auto e=draw_evidence(expected,ds,de,revision,NAN,double(f.min_ml)/1000,double(f.estimate_ml)/1000,double(f.max_ml)/1000);
+        if(!e.complete||!e.heat.valid)return error(status,409,"draw heat evidence unavailable");
+        h=e.heat;draw={h.min_proxy_kwh,h.kwh,h.max_proxy_kwh};
+    }
+    const auto info=archive_info();
+    if(!info.available||!info.oldest||std::strcmp(info.boot_id,boot->valuestring))return error(status,409,"model archive unavailable");
+    auto* rows=new(std::nothrow) ArchiveRing::Entry[16];if(!rows)return error(status,503,"allocation failed");
+    BudgetFlowWindow window(a,d,ds,de);
+    uint64_t cursor=info.oldest-1;unsigned passes=0;bool intact=true;
+    while(cursor<info.newest){
+        ArchiveInfo current{};ArchiveRing::Page p{};
+        if(archive_read(info.boot_id,cursor,rows,16,current,p)!=ArchiveRead::ok||p.lost||!p.count||current.dropped!=info.dropped){intact=false;break;}
+        for(size_t i=0;i<p.count&&rows[i].seq<=info.newest;++i)window.add(rows[i].seq,rows[i].value);
+        cursor=p.next_cursor;if(++passes%16==0)vTaskDelay(1);
+    }
+    delete[] rows;
+    if(!intact||archive_info().dropped!=info.dropped||!window.valid()||(session&&window.revision()!=revision))
+        return error(status,409,"additional flow or incomplete model window");
+    if(session){
+        if(!completed(session->lock))return error(status,409,"event invalidated");
+        for(unsigned j=0;j<unsigned(index-1);++j)if((session->fusion.training_mask&(uint64_t(1)<<j))&&!completed(sessions[j].lock))
+            return error(status,409,"training invalidated");
+    }
+    const auto r=energy_budget(electrical,draw,eta,loss,stop-start,has_initial?&initial:nullptr);
+    if(!r.valid)return error(status,409,"budget inputs outside scenario domain");
+    auto* o=cJSON_CreateObject();if(!o)return nullptr;
+    cJSON_AddNumberToObject(o,"v",1);cJSON_AddStringToObject(o,"mode","retrospective_conditional_scenario");
+    cJSON_AddNumberToObject(o,"session_id",index);cJSON_AddNumberToObject(o,"reference_mc_operator",reference);
+    cJSON_AddItemToObject(o,"meter_interval",meter.release());
+    ciqdiag::add_u64(o,"first_model_seq",window.first_seq());ciqdiag::add_u64(o,"last_model_seq",window.last_seq());
+    cJSON_AddNumberToObject(o,"sensor_revision",window.revision());
+    auto add=[&](const char* k,const ScenarioRange& v){auto* a=cJSON_AddArrayToObject(o,k);if(a){cJSON_AddItemToArray(a,cJSON_CreateNumber(v.lo));cJSON_AddItemToArray(a,cJSON_CreateNumber(v.mid));cJSON_AddItemToArray(a,cJSON_CreateNumber(v.hi));}};
+    add("electrical_proxy_kwh",electrical);add("efficiency_operator",eta);add("daily_loss_kwh_operator",loss);
+    add("heater_heat_scenario_kwh",r.heat);add("draw_heat_proxy_kwh",draw);add("standing_loss_scenario_kwh",r.loss);add("net_change_scenario_kwh",r.change);
+    if(session){ciqdiag::add_u64(o,"draw_first_model_seq",h.first_seq);ciqdiag::add_u64(o,"draw_last_model_seq",h.last_seq);}
+    if(r.final_known){add("initial_energy_kwh_operator",initial);add("final_energy_scenario_kwh",r.final);cJSON_AddBoolToObject(o,"negative_energy_scenario",r.final.lo<0);}
+    else {cJSON_AddNullToObject(o,"initial_energy_kwh_operator");cJSON_AddNullToObject(o,"final_energy_scenario_kwh");}
+    cJSON_AddNullToObject(o,"verified_net_cylinder_energy_kwh");cJSON_AddNullToObject(o,"fusion_absolute_usable_l");
+    cJSON_AddBoolToObject(o,"power_outside_counter_proxy_range",power->valuedouble<inner->valuedouble||power->valuedouble>outer->valuedouble);
     status=200;return o;
 }
 cJSON* calibration_page(unsigned after,unsigned limit){

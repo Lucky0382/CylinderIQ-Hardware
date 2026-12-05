@@ -784,7 +784,8 @@ static esp_err_t handler_thermal_analysis(httpd_req_t* req){
     if(memchr(body.get(),0,n))return send_json_response(req,400,"{}");
     body[n]=0;std::unique_ptr<cJSON,decltype(&cJSON_Delete)> root(cJSON_ParseWithOpts(body.get(),nullptr,1),&cJSON_Delete);
     if(!ciq::commissioning_authorized(token))return commissioning_denied(req);
-    int status=503;auto* o=req->user_ctx==reinterpret_cast<void*>(5)?ciq::standing_loss_request(root.get(),status):
+    int status=503;auto* o=req->user_ctx==reinterpret_cast<void*>(6)?ciq::budget_request(root.get(),status):
+        req->user_ctx==reinterpret_cast<void*>(5)?ciq::standing_loss_request(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(4)?ciq::meter_interval_request(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(3)?ciq::energy_request(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(2)?ciq::fusion_request(root.get(),status):
@@ -799,6 +800,7 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/calibration/energy", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(3) },
     { .uri = "/api/v1/meter/interval", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(4) },
     { .uri = "/api/v1/calibration/standing", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(5) },
+    { .uri = "/api/v1/calibration/budget", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(6) },
     { .uri = "/api/v1/calibration/lock", .method = HTTP_POST, .handler = handler_calibration_write, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/measure", .method = HTTP_POST, .handler = handler_calibration_write, .user_ctx = reinterpret_cast<void*>(1) },
     { .uri = "/api/v1/calibration/page", .method = HTTP_GET, .handler = handler_calibration_page, .user_ctx = NULL },
