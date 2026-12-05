@@ -127,7 +127,7 @@ extern "C" void app_main(void)
 
     xTaskCreatePinnedToCore(
         uart_proxy_rx_task, "uart_rx",
-        4096, NULL, 4,
+        8192, NULL, 4,
         NULL, 0);
 
     // Coordinator initialization completed before receiver startup.
