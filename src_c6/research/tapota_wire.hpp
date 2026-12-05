@@ -20,7 +20,7 @@ inline uint32_t crc(const uint8_t* p,size_t n){uint32_t c=0xffffffffu;for(size_t
 inline bool valid(const Message& m){
     auto op=uint8_t(m.op);
     if(op<1||op>8||!m.request||!m.session||m.size>max_data)return false;
-    if(m.response)return m.size==(m.op==Op::status?30:1)&&m.data[0]<=uint8_t(Code::unavailable);
+    if(m.response)return m.size==(m.op==Op::status?38:1)&&m.data[0]<=uint8_t(Code::unavailable);
     switch(m.op){
         case Op::status:case Op::finish:return m.size==0&&m.offset==0;
         case Op::manifest:return m.size==32&&m.offset>=256;
