@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "rom/ets_sys.h"
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -363,6 +364,7 @@ void sensors_task(void*) {
         }
         xSemaphoreTake(s_mutex,portMAX_DELAY);
         bool ready=s_bus_ok;
+        const uint32_t cycle_revision=s_revision;
         ciq::Rom due[ciq::registry_capacity]{};
         size_t count=0;
         for(size_t i=0;i<s_registry.count();++i) {
@@ -384,14 +386,18 @@ void sensors_task(void*) {
         // Externally powered DS18B20s, 12-bit conversion. One bus master only.
         vTaskDelay(pdMS_TO_TICKS(760)+1);
         const uint64_t converted=now_ms();
+        float temperatures[ciq::registry_capacity];
+        bool checks[ciq::registry_capacity];
         for(size_t i=0;i<count;++i) {
-            float temp=NAN;
-            bool crc_ok=true;
+            float temp=NAN; bool crc_ok=true;
             const bool ok=ds18b20_read_temp(due[i].data(),&temp,&crc_ok);
-            xSemaphoreTake(s_mutex,portMAX_DELAY);
-            s_registry.record(due[i],ok?temp:NAN,converted,crc_ok);
-            xSemaphoreGive(s_mutex);
+            temperatures[i]=ok?temp:NAN;checks[i]=crc_ok;
         }
+        // Publish the entire conversion together, never partially updated role values.
+        xSemaphoreTake(s_mutex,portMAX_DELAY);
+        if(cycle_revision==s_revision)
+            for(size_t i=0;i<count;++i)s_registry.record(due[i],temperatures[i],converted,checks[i]);
+        xSemaphoreGive(s_mutex);
         const uint64_t elapsed=now_ms()-cycle;
         if(elapsed<1000)vTaskDelay(pdMS_TO_TICKS(1000-elapsed)+1);
         else vTaskDelay(1);
@@ -412,6 +418,16 @@ sensor_readings_t sensors_get(void) {
     r.mains_supply=role_value(ciq::Role::mains_supply,now);
     r.tundish=role_value(ciq::Role::tundish,now);
     r.valid=std::isfinite(r.hot_outlet)&&std::isfinite(r.cylinder_inlet)&&std::isfinite(r.mains_supply);
+    r.config_revision=s_revision;
+    if(r.valid) {
+        const auto a=s_registry.assigned(ciq::Role::hot_outlet)->sample_ms;
+        const auto b=s_registry.assigned(ciq::Role::cylinder_inlet)->sample_ms;
+        const auto c=s_registry.assigned(ciq::Role::mains_supply)->sample_ms;
+        r.sample_ms=std::min(a,std::min(b,c));
+        // Require all three channels to originate from the same conversion.
+        r.valid=a==b&&b==c;
+    }
+    if(std::isfinite(r.tundish))r.tundish_sample_ms=s_registry.assigned(ciq::Role::tundish)->sample_ms;
     r.leak_wet=false; // Not installed, not a verified dry measurement.
     xSemaphoreGive(s_mutex);return r;
 }
