@@ -533,6 +533,7 @@ static esp_err_t handler_switch_shower_off(httpd_req_t *req) { return forward_sw
 static esp_err_t handler_switch_bath_on(httpd_req_t *req)    { return forward_switch_request(req, "POST"); }
 static esp_err_t handler_switch_bath_off(httpd_req_t *req)   { return forward_switch_request(req, "POST"); }
 static esp_err_t handler_switch_pair(httpd_req_t *req)       { return forward_switch_request(req, "POST"); }
+static esp_err_t handler_get_zigbee_devices(httpd_req_t *req) { return forward_switch_request(req,"GET"); }
 static esp_err_t handler_get_pair_state(httpd_req_t *req)    { return forward_switch_request(req, "GET");  }
 static esp_err_t handler_switch_clear(httpd_req_t *req)      { return forward_switch_request(req, "POST"); }
 static esp_err_t handler_switch_post_wildcard(httpd_req_t *req) { return forward_switch_request(req, "POST"); }
@@ -585,6 +586,7 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/*",                 .method = HTTP_OPTIONS, .handler = handler_options,              .user_ctx = NULL },
 
     // Switch & Valve control (forwarded to C6 coordinator)
+    { .uri = "/devices/*", .method = HTTP_GET, .handler = handler_get_zigbee_devices, .user_ctx = NULL },
     { .uri = "/switches",          .method = HTTP_GET,  .handler = handler_get_switches,            .user_ctx = NULL },
     { .uri = "/switch/top/on",     .method = HTTP_POST, .handler = handler_switch_top_on,           .user_ctx = NULL },
     { .uri = "/switch/top/off",    .method = HTTP_POST, .handler = handler_switch_top_off,          .user_ctx = NULL },
