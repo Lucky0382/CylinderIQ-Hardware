@@ -56,6 +56,16 @@ typedef struct {
 } zb_metering_t;
 bool zigbee_coord_metering(unsigned index,zb_metering_t* out,unsigned* total);
 unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned limit,unsigned* total);
+// Research role mapping, distinct from legacy slots; no relay actuation.
+typedef struct {
+    uint32_t revision;
+    bool storage_ok;
+    uint8_t upper[8],lower[8];
+} zb_roles_t;
+zb_roles_t zigbee_coord_roles_get(void);
+// Return HTTP-compatible status: 200 saved, 400 invalid, 409 conflict, 503 unavailable.
+int zigbee_coord_roles_set(uint32_t expected,const uint8_t upper[8],const uint8_t lower[8]);
+int zigbee_coord_join_window(uint8_t seconds);
 void            zigbee_coord_init(void);
 void            zigbee_coord_permit_join(switch_id_t slot, uint8_t duration_s);
 bool            zigbee_coord_switch_set(switch_id_t sw, bool on);
