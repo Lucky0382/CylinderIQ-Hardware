@@ -8,3 +8,5 @@ for test in test_research_thermal test_sensor_registry test_flow_input test_regi
     "$build/$test"
     printf '%s PASS\n' "$test"
 done
+
+python3 "$root/tests/test_tapota_client.py"
