@@ -16,20 +16,31 @@ int main() {
     assert(!ha_reference(50,20,false).valid);
     assert(!ha_reference(NAN,20,true).valid);
     assert(!ha_reference(50,200,true).valid);
-    FlowGate gate;
+    assert(thermal_estimate(50,20,true,50,120).litres == 0);
+    assert(thermal_estimate(60,20,true,50,120).litres == 30);
+    assert(thermal_estimate(55,20,true,50,120).litres > 17.14);
+    assert(!thermal_estimate(60,20,true,NAN,120).valid);
+    assert(!thermal_estimate(60,20,true,50,0).valid);
+    FlowGate operating;
+    auto op = operating.update(0,true,false,sample(0,60,20));
+    assert(op.displayed.valid && op.displayed.litres == 30);
+    op = operating.update(1000,true,true,sample(1000,65,20));
+    assert(op.held && op.displayed.litres == 30 && op.raw.litres == 40);
+    GateConfig legacy; legacy.target_c = 35;
+    FlowGate gate(legacy);
     auto r = gate.update(0,true,false,sample(0));
     assert(r.displayed.valid && r.displayed.litres == 60);
     r=gate.update(1000,true,true,sample(1000,60,10));
     assert(r.held && r.displayed.litres==60 && r.raw.litres==60);
     r=gate.update(2000,true,true,sample(2000,55,10));
-    assert(r.held && r.displayed.litres==60 && r.raw.litres==53);
+    assert(r.held && r.displayed.litres==60 && std::fabs(r.raw.litres-120.0*20/45)<1e-9);
     r=gate.update(3000,true,false,sample(3000,48,20));
     assert(r.phase==Phase::settling);
     for(uint64_t t=4000;t<23000;t+=1000) {
         r=gate.update(t,true,false,sample(t,48,20)); assert(r.held);
     }
     r=gate.update(23000,true,false,sample(23000,48,20));
-    assert(!r.held && r.phase==Phase::idle && r.displayed.litres==56);
+    assert(!r.held && r.phase==Phase::idle && std::fabs(r.displayed.litres-120.0*13/28)<1e-9);
     r=gate.update(24000,true,true,sample(24000)); assert(r.held);
     r=gate.update(25000,true,false,sample(25000)); assert(r.held);
     r=gate.update(26000,true,true,sample(26000)); assert(r.held && r.displayed.litres==56);
