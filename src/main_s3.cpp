@@ -22,6 +22,7 @@
 #include "buttons.h"
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
+#include "research/commissioning.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -108,6 +109,8 @@ extern "C" void app_main(void)
 
     ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
     ciq::raw_archive_init();
+    const auto commission_err=ciq::commissioning_init();
+    if(commission_err!=ESP_OK)ESP_LOGE(TAG,"Commissioning disabled: %s",esp_err_to_name(commission_err));
     http_server_start();
 
     // ── 7. Hardware Commissioning Buttons ─────────────────────
