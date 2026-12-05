@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 
@@ -36,7 +38,7 @@ struct GateConfig {
     uint64_t timeout_ms = 240000;
     uint64_t max_sample_gap_ms = 3000;
     double band_c = 0.35;
-    double target_c = 50.0;
+    double target_c = 42.0;
     double capacity_l = 120.0;
 };
 enum class Phase { idle, flowing, settling, flow_unknown };
@@ -104,6 +106,31 @@ private:
     bool initialized_ = false, stable_ = false;
     uint64_t stopped_ = 0, last_now_ = 0, previous_ms_ = 0;
     ThermalSample anchor_{};
+};
+
+// Fixed comparison thresholds share the same flow and sample history.
+constexpr size_t comparison_count = 5;
+constexpr double comparison_targets[comparison_count] = {35, 40, 42, 45, 50};
+inline GateConfig with_target(GateConfig c, double target) {
+    c.target_c = target;
+    return c;
+}
+class ThresholdBank {
+public:
+    explicit ThresholdBank(GateConfig c = {}) : gates_{{
+        FlowGate(with_target(c,35)), FlowGate(with_target(c,40)),
+        FlowGate(with_target(c,42)), FlowGate(with_target(c,45)),
+        FlowGate(with_target(c,50))
+    }} {}
+    std::array<GateOutput,comparison_count> update(uint64_t now, bool flow_known,
+                                                   bool flow, const ThermalSample& sample) {
+        std::array<GateOutput,comparison_count> out{};
+        for(size_t i=0;i<comparison_count;++i)
+            out[i]=gates_[i].update(now,flow_known,flow,sample);
+        return out;
+    }
+private:
+    std::array<FlowGate,comparison_count> gates_;
 };
 
 // Measured volume to a specified thermal threshold is an effective volume,
