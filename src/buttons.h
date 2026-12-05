@@ -25,7 +25,7 @@ extern "C" {
 // ──────────────────────────────────────────────────────────────
 
 #define BUTTON_BOOT_GPIO    0   // On-board BOOT button
-#define BUTTON_TOP_GPIO     4   // External Button 1 (Top)
+#define BUTTON_TOP_GPIO     4   // Legacy only; research reserves GPIO4 for external commissioning
 #define BUTTON_BOT_GPIO     5   // External Button 2 (Bottom)
 
 void buttons_init(void);
