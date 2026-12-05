@@ -2,7 +2,7 @@
 // Existing low-level bit-bang and Search ROM primitives retained.
 #include "sensors.h"
 #include "nvs_store.h"
-#include "research/sensor_registry.hpp"
+#include "research/sensor_runtime.hpp"
 #include "research/registry_store.hpp"
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -284,8 +284,9 @@ static bool ds18b20_start_all_conversions(void)
 }
 
 // Read scratchpad from one sensor addressed by its ROM.
-static bool ds18b20_read_temp(const uint8_t *rom, float *temp_c)
+static bool ds18b20_read_temp(const uint8_t *rom, float *temp_c, bool *crc_ok)
 {
+    *crc_ok = true;
     if (!ow_reset()) return false;
 
     ow_write_byte(CMD_MATCH_ROM);
@@ -300,6 +301,7 @@ static bool ds18b20_read_temp(const uint8_t *rom, float *temp_c)
     }
 
     if (ds18b20_crc8(sp, 8) != sp[8]) {
+        *crc_ok = false;
         return false;
     }
 
@@ -384,11 +386,10 @@ void sensors_task(void*) {
         const uint64_t converted=now_ms();
         for(size_t i=0;i<count;++i) {
             float temp=NAN;
-            const bool ok=ds18b20_read_temp(due[i].data(),&temp);
+            bool crc_ok=true;
+            const bool ok=ds18b20_read_temp(due[i].data(),&temp,&crc_ok);
             xSemaphoreTake(s_mutex,portMAX_DELAY);
-            // Low-level driver reports failure but not its cause: do not
-            // mislabel every failure as CRC. Invalid data remains unavailable.
-            s_registry.record(due[i],ok?temp:NAN,converted,true);
+            s_registry.record(due[i],ok?temp:NAN,converted,crc_ok);
             xSemaphoreGive(s_mutex);
         }
         const uint64_t elapsed=now_ms()-cycle;
