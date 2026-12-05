@@ -15,6 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash tests/run_host_tests.sh
+      - run: python3 tools/verify_ota_artifacts.py --self-test
   firmware:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -44,6 +45,7 @@ jobs:
           fi
           cp "${{ matrix.target == 's3' && 'default_16MB.csv' || 'partitions_4MB.csv' }}" "dist/$target/partition-layout.csv"
           git rev-parse HEAD > "dist/$target/commit.txt"
+          python tools/verify_ota_artifacts.py --target "$target" --directory "dist/$target"
           (cd "dist/$target" && sha256sum *.bin > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
