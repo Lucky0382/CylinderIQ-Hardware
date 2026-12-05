@@ -222,6 +222,7 @@ void switch_control_dispatch(const char *method,
         if(online){cJSON_AddNumberToObject(obj,"zigbee_pan",pan);cJSON_AddNumberToObject(obj,"zigbee_channel",channel);}
         else{cJSON_AddNullToObject(obj,"zigbee_pan");cJSON_AddNullToObject(obj,"zigbee_channel");}
         cJSON_AddNumberToObject(obj,"inventory_count",total);
+        cJSON_AddNumberToObject(obj,"tap_raw_queue_drops",ciq::tap_raw_queue_drops());
         const auto roles=zigbee_coord_roles_get();
         cJSON_AddBoolToObject(obj,"roles_storage_ok",roles.storage_ok);
         cJSON_AddNumberToObject(obj,"roles_revision",roles.revision);

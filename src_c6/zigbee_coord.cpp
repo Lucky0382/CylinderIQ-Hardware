@@ -25,6 +25,8 @@
 #include "research/report_plan.hpp"
 #include "research/tapiq_runtime.hpp"
 #include "research/clock_relay.hpp"
+#include "research/tap_raw_wire.hpp"
+#include <atomic>
 #include "esp_random.h"
 #include "../src/research/tap_event_ledger.hpp"
 #include "uart_proxy.h"
@@ -48,6 +50,7 @@
 #include "freertos/timers.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "../src/research/diagnostics.hpp"
 
 // Set storage partition name for esp-zigbee dataset persistence
 extern "C" void esp_zigbee_set_storage_name(const char *name);
@@ -87,6 +90,9 @@ static QueueHandle_t s_tapota_replies=nullptr;
 struct ClockReply {ciq::Ieee ieee; iqclock::Response response;};
 static QueueHandle_t s_clock_replies=nullptr;
 static QueueHandle_t s_tap_events=nullptr;
+static QueueHandle_t s_tap_raw=nullptr;
+static uint64_t s_raw_seq=0; // Zigbee callback is the sole producer
+static std::atomic<uint32_t> s_raw_drops{0};
 static ciq::SetupProgress s_setup[32];
 static constexpr ciq::ReportingPlan s_reporting{};
 static uint64_t s_last_identity[32]{};
@@ -358,24 +364,48 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
     ciq::Ieee ieee{};esp_zb_ieee_address_by_short(addr,ieee.data());
     if(!ciq::valid_ieee(ieee))return ESP_ERR_INVALID_ARG;
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
-    bool accepted=false;
+    bool accepted=false,fresh=false;ciq::TapRaw raw;
     xSemaphoreTake(s_state_mutex,portMAX_DELAY);
     for(size_t i=0;i<s_inventory.count();++i){
         const auto& d=*s_inventory.at(i);
         if(d.address_known&&d.address==addr&&d.ieee==ieee&&tapiq_model_verified(i)){
-            accepted=command==tapiq::sample_command?s_tapiq[i].sample(sample,now):
-                     command==tapiq::ambient_command?s_tapiq[i].ambient(ambient,now):
-                     s_tapiq[i].event(event,now);
+            auto& receiver=s_tapiq[i];const auto before=receiver.snapshot();
+            accepted=command==tapiq::sample_command?receiver.sample(sample,now):
+                     command==tapiq::ambient_command?receiver.ambient(ambient,now):receiver.event(event,now);
+            const auto& after=receiver.snapshot();
+            if(accepted&&command==tapiq::sample_command&&after.sample_known&&
+                (!before.sample_known||before.sample.boot!=after.sample.boot||before.sample.seq!=after.sample.seq)){
+                fresh=true;raw.kind=1;raw.sample=after.sample;
+            }else if(accepted&&command==tapiq::ambient_command&&after.ambient_known&&
+                (!before.ambient_known||before.ambient.boot!=after.ambient.boot||before.ambient.ms!=after.ambient.ms)){
+                fresh=true;raw.kind=3;raw.ambient=after.ambient;
+            }
+            if(fresh){raw.ieee=ieee;raw.c6_rx_ms=now;raw.gaps=after.gaps;raw.abandoned=after.abandoned;}
             break;
         }
     }
     xSemaphoreGive(s_state_mutex);
+    if(fresh){
+        raw.forward_seq=++s_raw_seq;raw.queue_drops=s_raw_drops.load();
+        raw.c6_boot=ciqdiag::history_error==ESP_OK?ciqdiag::history.total:0;
+        if(!raw.c6_boot||!s_tap_raw||xQueueSend(s_tap_raw,&raw,0)!=pdTRUE)++s_raw_drops;
+    }
     // Callback never writes flash or UART; leaf retries until durable S3 ACK.
     if(accepted&&command==2){
         const ciq::TapEventRecord r{ieee,event};
         if(!s_tap_events||xQueueSend(s_tap_events,&r,0)!=pdTRUE)return ESP_ERR_NO_MEM;
     }
     return accepted?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+uint32_t ciq::tap_raw_queue_drops(){return s_raw_drops.load();}
+static void tap_raw_forward_task(void*){
+    for(;;){
+        ciq::TapRaw r;if(xQueueReceive(s_tap_raw,&r,portMAX_DELAY)!=pdTRUE)continue;
+        char hex[347],line[400];
+        if(!ciq::raw_hex(r,hex)){++s_raw_drops;continue;}
+        std::snprintf(line,sizeof(line),"{\"type\":\"tap_raw_v1\",\"frame\":\"%s\"}",hex);
+        uart_proxy_send(line);
+    }
 }
 static void tap_event_forward_task(void*){
     for(;;){
@@ -920,6 +950,10 @@ void zigbee_coord_init(void)
     configASSERT(s_tapota_replies);
     s_clock_replies=xQueueCreate(4,sizeof(ClockReply));
     if(!s_clock_replies)ESP_LOGE(TAG,"Clock probes unavailable");
+    s_tap_raw=xQueueCreate(32,sizeof(ciq::TapRaw));
+    if(!s_tap_raw||xTaskCreate(tap_raw_forward_task,"tap_raw",4096,nullptr,3,nullptr)!=pdPASS){
+        s_tap_raw=nullptr;ESP_LOGE(TAG,"TapIQ raw forwarding unavailable");
+    }
     s_tap_events=xQueueCreate(8,sizeof(ciq::TapEventRecord));
     if(!s_tap_events||xTaskCreate(tap_event_forward_task,"tap_forward",3072,nullptr,3,nullptr)!=pdPASS){
         s_tap_events=nullptr;ESP_LOGE(TAG,"TapIQ event forwarding unavailable");
