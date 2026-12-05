@@ -1,5 +1,8 @@
 #include "commissioning.hpp"
 #include "commissioning_gate.hpp"
+#include "uart_bridge.h"
+#include "esp_log.h"
+#include <cstdlib>
 #include "driver/gpio.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -15,6 +18,14 @@ static constexpr gpio_num_t commissioning_pin=GPIO_NUM_4;
 static CommissioningGesture gesture;
 static CommissioningGate gate;
 static SemaphoreHandle_t lock=nullptr;
+static void request_join_window(bool open) {
+    int status=503;char* response=nullptr;
+    const bool received=uart_bridge_commission_c6(open?"/research/join/open":"/research/join/close",
+                                                 "",&status,&response);
+    free(response);
+    ESP_LOGI("commissioning","Join %s request: %s (%d)",open?"open":"close",
+             received&&status==200?"accepted":"not confirmed",status);
+}
 static uint64_t now_ms(){return static_cast<uint64_t>(esp_timer_get_time()/1000);}
 static void commissioning_task(void*) {
     for(;;) {
@@ -27,6 +38,9 @@ static void commissioning_task(void*) {
             // Physical USB/serial console only. Do not expose this in telemetry.
             printf("\nCIQ commissioning token (5 minutes): %s\n",token);
             fflush(stdout);
+            // Pairing requires only the external button; serial token is for role edits.
+            request_join_window(true);
+            if(!commissioning_is_open())request_join_window(false);
         }
         xSemaphoreTake(lock,portMAX_DELAY);
         if(!gate.active(now_ms()))gate.close();
@@ -62,5 +76,6 @@ bool commissioning_is_open() {
 void commissioning_close() {
     if(!lock)return;
     xSemaphoreTake(lock,portMAX_DELAY);gate.close();xSemaphoreGive(lock);
+    request_join_window(false);
 }
 }
