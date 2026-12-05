@@ -24,6 +24,8 @@
 #include "research/metering.hpp"
 #include "research/report_plan.hpp"
 #include "research/tapiq_runtime.hpp"
+#include "research/tapota_relay.hpp"
+#include "freertos/queue.h"
 #include "esp_zigbee_attribute.h"
 #include "esp_zigbee_cluster.h"
 #include "esp_zigbee_endpoint.h"
@@ -75,6 +77,8 @@ static ciq::ImmersionRoles s_roles;
 static bool s_roles_storage_ok=false;
 static ciq::MeterState s_meters[32];
 static ciq::TapReceiver s_tapiq[32];
+struct TapOtaReply {ciq::Ieee ieee;tapota::Message message;};
+static QueueHandle_t s_tapota_replies=nullptr;
 static ciq::SetupProgress s_setup[32];
 static constexpr ciq::ReportingPlan s_reporting{};
 static uint64_t s_last_identity[32]{};
@@ -300,6 +304,24 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
     const auto* bytes=static_cast<const uint8_t*>(m.data.value);
     if(size_t(bytes[0])+1!=m.data.size)return ESP_ERR_INVALID_ARG;
     const auto command=m.info.command.id;
+    if(command==tapota::response_cmd){
+        tapota::Message reply;
+        if(!tapota::decode(bytes+1,bytes[0],reply)||!reply.response||!s_tapota_replies)return ESP_ERR_INVALID_ARG;
+        const auto addr=m.info.src_address.u.short_addr;
+        if(!addr||addr>=0xfff8)return ESP_ERR_INVALID_ARG;
+        ciq::Ieee ieee{};esp_zb_ieee_address_by_short(addr,ieee.data());
+        if(!ciq::valid_ieee(ieee))return ESP_ERR_INVALID_ARG;
+        bool verified=false;
+        xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+        for(size_t i=0;i<s_inventory.count();++i){
+            const auto& d=*s_inventory.at(i);
+            if(d.address_known&&d.address==addr&&d.ieee==ieee&&tapiq_model_verified(i)){verified=true;break;}
+        }
+        xSemaphoreGive(s_state_mutex);
+        if(!verified)return ESP_ERR_INVALID_STATE;
+        const TapOtaReply item{ieee,reply};
+        return xQueueSend(s_tapota_replies,&item,0)==pdTRUE?ESP_OK:ESP_ERR_NO_MEM;
+    }
     tapiq::SamplePart sample{};tapiq::WireAmbient ambient{};tapiq::WireEvent event{};
     const bool decoded=command==tapiq::sample_command?tapiq::decode_sample(bytes+1,bytes[0],sample):
         command==tapiq::ambient_command?tapiq::decode_ambient(bytes+1,bytes[0],ambient):
@@ -324,6 +346,48 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
     xSemaphoreGive(s_state_mutex);
     // Deliberately no application ACK until the S3 commits the durable record.
     return accepted?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+bool ciq::tapota_exchange(const ciq::Ieee& ieee,const tapota::Message& request,tapota::Message& response){
+    if(!s_tapota_replies||!s_state_mutex||!ciq::valid_ieee(ieee)||request.response)return false;
+    tapota::Frame frame;if(!tapota::encode(request,frame))return false;
+    TapOtaReply discarded;
+    while(xQueueReceive(s_tapota_replies,&discarded,0)==pdTRUE){}
+    if(!esp_zb_lock_acquire(pdMS_TO_TICKS(100)+1))return false;
+    uint16_t address=0xffff;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    if(s_coord_ready)for(size_t i=0;i<s_inventory.count();++i){
+        const auto& d=*s_inventory.at(i);
+        if(d.address_known&&d.ieee==ieee&&tapiq_model_verified(i)){address=d.address;break;}
+    }
+    xSemaphoreGive(s_state_mutex);
+    ciq::Ieee current{};
+    if(address<0xfff8&&address)esp_zb_ieee_address_by_short(address,current.data());
+    if(current!=ieee){esp_zb_lock_release();return false;}
+    uint8_t octets[62]{};octets[0]=static_cast<uint8_t>(frame.size);
+    memcpy(octets+1,frame.bytes.data(),frame.size);
+    esp_zb_zcl_custom_cluster_cmd_req_t cmd{};
+    cmd.zcl_basic_cmd.dst_addr_u.addr_short=address;
+    cmd.zcl_basic_cmd.dst_endpoint=1;cmd.zcl_basic_cmd.src_endpoint=COORD_ENDPOINT;
+    cmd.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    cmd.profile_id=0x0104;cmd.cluster_id=tapiq::sample_cluster;
+    cmd.direction=ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
+    cmd.custom_cmd_id=tapota::request_cmd;
+    cmd.data.type=ESP_ZB_ZCL_ATTR_TYPE_OCTET_STRING;
+    cmd.data.size=static_cast<uint16_t>(frame.size+1);cmd.data.value=octets;
+    esp_zb_zcl_custom_cluster_cmd_req(&cmd);
+    esp_zb_lock_release();
+    // No stack lock while waiting. The outer UART request timeout is 2500 ms.
+    const int64_t deadline=esp_timer_get_time()+1500000;
+    for(;;){
+        const auto remaining=deadline-esp_timer_get_time();
+        if(remaining<=0)return false;
+        TapOtaReply item;
+        if(xQueueReceive(s_tapota_replies,&item,pdMS_TO_TICKS((remaining+999)/1000)+1)!=pdTRUE)return false;
+        const auto& m=item.message;
+        if(item.ieee==ieee&&m.response&&m.request==request.request&&m.session==request.session&&m.op==request.op){
+            response=m;return true;
+        }
+    }
 }
 bool ciq::tap_device_snapshot(unsigned index,ciq::TapDeviceSnapshot& out,unsigned& total){
     if(!s_state_mutex)return false;
@@ -755,6 +819,8 @@ void zigbee_coord_init(void)
 
     s_state_mutex = xSemaphoreCreateMutex();
     configASSERT(s_state_mutex);
+    s_tapota_replies=xQueueCreate(4,sizeof(TapOtaReply));
+    configASSERT(s_tapota_replies);
     memset(s_sw, 0, sizeof(s_sw));
 
     load_research_roles();
