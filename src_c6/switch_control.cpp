@@ -157,7 +157,7 @@ static char* tapiq_snapshot_json(unsigned index,const ciq::TapDeviceSnapshot& s,
     if(ok&&v.event_known){
         const auto& e=v.event;auto* o=cJSON_AddObjectToObject(root,"event");
         ok=o&&add_u64_string(o,"boot",e.key.boot)&&add_u64_string(o,"id",e.key.id)&&
-            cJSON_AddNumberToObject(o,"revision",e.key.revision)&&cJSON_AddNumberToObject(o,"kind",e.kind)&&
+            add_u64_string(o,"revision",e.key.revision)&&cJSON_AddNumberToObject(o,"kind",e.kind)&&
             add_u64_string(o,"edge_ms",e.edge_ms)&&add_u64_string(o,"received_c6_ms",v.event_rx_ms)&&
             cJSON_AddBoolToObject(o,"acknowledged",false);
     }else if(ok)ok=cJSON_AddNullToObject(root,"event")!=nullptr;
