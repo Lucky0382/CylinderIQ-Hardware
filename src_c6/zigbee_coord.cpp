@@ -22,6 +22,8 @@
 #include "research/device_inventory.hpp"
 #include "research/device_roles.hpp"
 #include "research/metering.hpp"
+#include "research/report_plan.hpp"
+#include "esp_zigbee_attribute.h"
 #include "esp_zigbee_cluster.h"
 #include "esp_zigbee_endpoint.h"
 #include "zcl/esp_zigbee_zcl_command.h"
@@ -71,6 +73,8 @@ static ciq::DeviceInventory s_inventory;
 static ciq::ImmersionRoles s_roles;
 static bool s_roles_storage_ok=false;
 static ciq::MeterState s_meters[32];
+static ciq::SetupProgress s_setup[32];
+static constexpr ciq::ReportingPlan s_reporting{};
 static uint64_t s_last_identity[32]{};
 static uint8_t s_poll_phase[32]{};
 static zb_pair_state_t   s_pair = {false, SWITCH_TOP, 0};
@@ -180,7 +184,16 @@ int zigbee_coord_roles_set(uint32_t expected,const uint8_t upper[8],const uint8_
                 if(e==ESP_OK)e=nvs_commit(h);
                 nvs_close(h);
             }
-            if(e==ESP_OK){s_roles=candidate;result=200;}
+            if(e==ESP_OK){
+                // Re-run setup only for devices newly assigned after this transaction.
+                for(size_t i=0;i<s_inventory.count();++i){
+                    const auto& id=s_inventory.at(i)->ieee;
+                    const bool was=id==s_roles.upper||id==s_roles.lower;
+                    const bool assigned=id==candidate.upper||id==candidate.lower;
+                    if(assigned&&!was)s_setup[i]=ciq::SetupProgress{};
+                }
+                s_roles=candidate;result=200;
+            }
             else s_roles_storage_ok=false; // uncertain persistence: require recovery/reload
         }
     }
@@ -218,7 +231,7 @@ static void handle_device_joined(uint16_t short_addr, const uint8_t *ieee)
         const auto& d=*s_inventory.at(i);
         if(d.ieee==id||!d.address_known) {
             s_meters[i]=ciq::MeterState{};
-            s_last_identity[i]=0;s_poll_phase[i]=0;
+            s_last_identity[i]=0;s_poll_phase[i]=0;s_setup[i]=ciq::SetupProgress{};
         }
     }
     // Rejoins refresh a known identity; reused short addresses never transfer ownership.
@@ -284,6 +297,12 @@ static esp_err_t research_zcl_action(esp_zb_core_action_callback_id_t id,const v
         if(m.info.status==ESP_ZB_ZCL_STATUS_SUCCESS)
             for(auto* v=m.variables;v;v=v->next)if(v->status==ESP_ZB_ZCL_STATUS_SUCCESS)
                 accept_meter_attribute(m.info.src_address,m.info.src_endpoint,m.info.dst_endpoint,m.info.cluster,v->attribute);
+    } else if(id==ESP_ZB_CORE_CMD_CONFIG_REPORT_RESP_CB_ID) {
+        const auto& m=*static_cast<const esp_zb_zcl_cmd_config_report_resp_message_t*>(message);
+        ESP_LOGI(TAG,"Configure-report response cluster=0x%04x tsn=%u status=0x%02x",
+            unsigned(m.info.cluster),unsigned(m.info.header.tsn),unsigned(m.info.status));
+        for(auto* v=m.variables;v;v=v->next)
+            ESP_LOGI(TAG,"  attribute=0x%04x status=0x%02x",unsigned(v->attribute_id),unsigned(v->status));
     }
     return ESP_OK;
 }
@@ -310,11 +329,80 @@ bool zigbee_coord_metering(unsigned index,zb_metering_t* out,unsigned* total) {
     xSemaphoreGive(s_state_mutex);return true;
 }
 
+// Best-effort configuration of explicitly assigned, interviewed devices.
+// Requests are separated by the scheduler; receipt and reporting are not
+// inferred from submission or TSN allocation.
+static void research_bind_result(esp_zb_zdp_status_t status,void*) {
+    ESP_LOGI(TAG,"Research bind response status=0x%02x",unsigned(status));
+}
+static void send_setup_step(uint8_t step,uint16_t address,const ciq::Ieee& ieee) {
+    if(step==0) {
+        auto attrs=ciq::tuya_basic_read;
+        esp_zb_zcl_read_attr_cmd_t req{};
+        req.zcl_basic_cmd.dst_addr_u.addr_short=address;
+        req.zcl_basic_cmd.dst_endpoint=1;req.zcl_basic_cmd.src_endpoint=COORD_ENDPOINT;
+        req.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+        req.clusterID=ciq::zcl_basic;req.attr_number=attrs.size();req.attr_field=attrs.data();
+        esp_zb_zcl_read_attr_cmd_req(&req);
+        return;
+    }
+    if(step<=3) {
+        esp_zb_zdo_bind_req_param_t req{};
+        memcpy(req.src_address,ieee.data(),8);req.src_endp=1;
+        req.cluster_id=ciq::bind_clusters[step-1];req.req_dst_addr=address;
+        req.dst_addr_mode=ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
+        esp_zb_get_long_address(req.dst_address_u.addr_long);req.dst_endp=COORD_ENDPOINT;
+        esp_zb_zdo_device_bind_req(&req,research_bind_result,nullptr);
+        return;
+    }
+    if(step>8)return;
+    const auto& spec=s_reporting.records[step-4];
+    if(!ciq::valid_report(spec))return;
+    uint16_t unsigned_change=static_cast<uint16_t>(spec.change);
+    int16_t signed_change=static_cast<int16_t>(spec.change);
+    esp_zb_uint48_t energy_change{};
+    energy_change.low=static_cast<uint32_t>(spec.change);
+    energy_change.high=static_cast<uint16_t>(spec.change>>32);
+    esp_zb_zcl_config_report_record_t record{};
+    record.direction=ESP_ZB_ZCL_REPORT_DIRECTION_SEND;
+    record.attributeID=spec.attribute;record.attrType=spec.type;
+    record.min_interval=spec.min_s;record.max_interval=spec.max_s;
+    if(spec.type==0x21)record.reportable_change=&unsigned_change;
+    else if(spec.type==0x29)record.reportable_change=&signed_change;
+    else if(spec.type==0x25)record.reportable_change=&energy_change;
+    // Discrete relay boolean has no reportable-change field.
+    esp_zb_zcl_config_report_cmd_t req{};
+    req.zcl_basic_cmd.dst_addr_u.addr_short=address;
+    req.zcl_basic_cmd.dst_endpoint=1;req.zcl_basic_cmd.src_endpoint=COORD_ENDPOINT;
+    req.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    req.direction=ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV;
+    req.clusterID=spec.cluster;req.record_number=1;req.record_field=&record;
+    const auto tsn=esp_zb_zcl_config_report_cmd_req(&req);
+    ESP_LOGI(TAG,"Configure reporting submitted cluster=0x%04x attr=0x%04x tsn=%u",
+        unsigned(spec.cluster),unsigned(spec.attribute),unsigned(tsn));
+}
+static bool try_setup_step(size_t& next,uint64_t now) {
+    if(!esp_zb_lock_acquire(pdMS_TO_TICKS(100)))return false;
+    uint16_t address=0xffff;ciq::Ieee ieee{};uint8_t step=255;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    const size_t n=s_inventory.count();
+    if(s_coord_ready&&s_roles_storage_ok&&n)for(size_t j=0;j<n;++j) {
+        const size_t i=next++%n;const auto& d=*s_inventory.at(i);
+        if(!d.address_known||!s_meters[i].moes()||
+           (d.ieee!=s_roles.upper&&d.ieee!=s_roles.lower)||!s_setup[i].due(now))continue;
+        if(esp_zb_address_short_by_ieee(const_cast<uint8_t*>(d.ieee.data()))!=d.address)continue;
+        ieee=d.ieee;address=d.address;step=s_setup[i].next;s_setup[i].submitted(now);break;
+    }
+    xSemaphoreGive(s_state_mutex);
+    if(step!=255)send_setup_step(step,address,ieee);
+    esp_zb_lock_release();return step!=255;
+}
+
 // Read-only polling fallback. One request per scheduler pass; no command
 // changes relay state. Only the exact interviewed TS0001 fingerprint gets
 // electrical reads. Other devices get a bounded Basic identity query.
 static void metering_poll_task(void*) {
-    size_t next=0;
+    size_t next=0,setup_next=0;bool setup_turn=false;
     static uint16_t identity[]={0x0004,0x0005};
     static uint16_t relay[]={0x0000};
     static uint16_t electrical[]={0x0505,0x0508,0x050b};
@@ -326,6 +414,8 @@ static void metering_poll_task(void*) {
         uint16_t address=0xffff,cluster=0;ciq::Ieee ieee{};
         uint16_t* attrs=nullptr;uint8_t count=0;
         const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
+        setup_turn=!setup_turn;
+        if(setup_turn&&try_setup_step(setup_next,now))continue;
         xSemaphoreTake(s_state_mutex,portMAX_DELAY);
         const size_t n=s_inventory.count();
         if(s_coord_ready&&n)for(size_t j=0;j<n;++j) {
@@ -564,15 +654,24 @@ static void zigbee_task(void *arg)
     // Registers Basic (Server), Identify (Server & Client), and On/Off (Client) clusters
     // so joining devices (MOES switch) find matching clusters and complete commissioning!
     esp_zb_on_off_switch_cfg_t switch_cfg = ESP_ZB_DEFAULT_ON_OFF_SWITCH_CONFIG();
-    esp_zb_ep_list_t *ep_list = esp_zb_on_off_switch_ep_create(COORD_ENDPOINT, &switch_cfg);
-    auto* clusters=esp_zb_ep_list_get_ep(ep_list,COORD_ENDPOINT);
-    configASSERT(clusters);
+    // Vendored v2 compatibility header marks add_electrical_meas_cluster as
+    // ESP_ERR_NOT_SUPPORTED. Use its explicit gateway endpoint API instead
+    // of aborting boot or pretending the unsupported helper registered 0x0B04.
+    auto* clusters=esp_zb_zcl_cluster_list_create();
+    auto* ep_list=esp_zb_ep_list_create();
+    configASSERT(clusters&&ep_list);
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(clusters,
+        esp_zb_basic_cluster_create(&switch_cfg.basic_cfg),ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(clusters,
         esp_zb_zcl_attr_list_create(ciq::zcl_basic),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
-    ESP_ERROR_CHECK(esp_zb_cluster_list_add_electrical_meas_cluster(clusters,
-        esp_zb_zcl_attr_list_create(ciq::zcl_electrical),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_on_off_cluster(clusters,
+        esp_zb_zcl_attr_list_create(ciq::zcl_onoff),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_metering_cluster(clusters,
         esp_zb_zcl_attr_list_create(ciq::zcl_meter),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    esp_zb_endpoint_config_t ep{};
+    ep.endpoint=COORD_ENDPOINT;ep.app_profile_id=0x0104;
+    ep.app_device_id=0x0005; // HA configuration tool / gateway
+    ESP_ERROR_CHECK(esp_zb_ep_list_add_gateway_ep(ep_list,clusters,ep));
     esp_zb_device_register(ep_list);
     esp_zb_core_action_handler_register(research_zcl_action);
 
