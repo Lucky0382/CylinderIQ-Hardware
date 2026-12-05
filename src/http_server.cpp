@@ -622,6 +622,7 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/ota/activate", .method = HTTP_POST, .handler = ciq::ota_activate_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/confirm", .method = HTTP_POST, .handler = ciq::ota_confirm_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/discard", .method = HTTP_POST, .handler = ciq::ota_discard_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/tap/frame", .method = HTTP_POST, .handler = ciq::ota_tap_frame_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/c6/status", .method = HTTP_GET, .handler = ciq::ota_c6_status_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/c6/upload", .method = HTTP_POST, .handler = ciq::ota_c6_upload_handler, .user_ctx = NULL },
     { .uri = "/api/v1/ota/c6/activate", .method = HTTP_POST, .handler = ciq::ota_c6_activate_handler, .user_ctx = NULL },
