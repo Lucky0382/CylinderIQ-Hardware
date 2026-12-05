@@ -1,0 +1,63 @@
+#include "commissioning.hpp"
+#include "commissioning_gate.hpp"
+#include "driver/gpio.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include <cstdio>
+
+namespace ciq {
+static CommissioningGesture gesture;
+static CommissioningGate gate;
+static SemaphoreHandle_t lock=nullptr;
+static uint64_t now_ms(){return static_cast<uint64_t>(esp_timer_get_time()/1000);}
+static void commissioning_task(void*) {
+    for(;;) {
+        if(gesture.update(gpio_get_level(GPIO_NUM_0)==0,now_ms())) {
+            uint8_t random[16];esp_fill_random(random,sizeof(random));
+            char token[33]{};
+            for(size_t i=0;i<sizeof(random);++i)
+                snprintf(token+i*2,3,"%02x",static_cast<unsigned>(random[i]));
+            xSemaphoreTake(lock,portMAX_DELAY);gate.open(token,now_ms());xSemaphoreGive(lock);
+            // Physical USB/serial console only. Do not expose this in telemetry.
+            printf("\nCIQ commissioning token (5 minutes): %s\n",token);
+            fflush(stdout);
+        }
+        xSemaphoreTake(lock,portMAX_DELAY);
+        if(!gate.active(now_ms()))gate.close();
+        xSemaphoreGive(lock);
+        vTaskDelay(pdMS_TO_TICKS(20)+1);
+    }
+}
+esp_err_t commissioning_init() {
+    if(lock)return ESP_ERR_INVALID_STATE;
+    gpio_config_t cfg{};
+    cfg.pin_bit_mask=1ULL<<GPIO_NUM_0;
+    cfg.mode=GPIO_MODE_INPUT;
+    cfg.pull_up_en=GPIO_PULLUP_ENABLE;
+    cfg.pull_down_en=GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type=GPIO_INTR_DISABLE;
+    const auto e=gpio_config(&cfg);if(e!=ESP_OK)return e;
+    lock=xSemaphoreCreateMutex();if(!lock)return ESP_ERR_NO_MEM;
+    if(xTaskCreate(commissioning_task,"commission",4096,nullptr,3,nullptr)!=pdPASS) {
+        vSemaphoreDelete(lock);lock=nullptr;return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+bool commissioning_authorized(const char* token) {
+    if(!lock)return false;
+    xSemaphoreTake(lock,portMAX_DELAY);
+    const bool ok=gate.authorize(token,now_ms());xSemaphoreGive(lock);return ok;
+}
+bool commissioning_is_open() {
+    if(!lock)return false;
+    xSemaphoreTake(lock,portMAX_DELAY);
+    const bool open=gate.active(now_ms());xSemaphoreGive(lock);return open;
+}
+void commissioning_close() {
+    if(!lock)return;
+    xSemaphoreTake(lock,portMAX_DELAY);gate.close();xSemaphoreGive(lock);
+}
+}
