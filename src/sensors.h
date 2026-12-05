@@ -82,6 +82,9 @@ bool sensors_swap_roles(int role_a, int role_b);
 // Get current active OneWire GPIO pin.
 int  sensors_get_gpio(void);
 
+// Only allow explicitly supported OneWire pins; excludes reserved GPIO13.
+bool sensors_gpio_allowed(int pin);
+
 // Set active OneWire GPIO pin (persisted to NVS) and trigger re-scan.
 void sensors_set_gpio(int pin);
 
