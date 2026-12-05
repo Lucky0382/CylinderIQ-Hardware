@@ -44,7 +44,7 @@ public:
     Writer(){mbedtls_md_init(&md_);}
     ~Writer(){abort();mbedtls_md_free(&md_);}
     Writer(const Writer&)=delete;Writer& operator=(const Writer&)=delete;
-    esp_err_t begin(size_t length,const Digest& digest){
+    esp_err_t begin(size_t length,const Digest& digest,bool sequential=false){
         if(active_||staged_||trial_pending())return ESP_ERR_INVALID_STATE;
         if(esp_ota_get_running_partition()!=esp_ota_get_boot_partition())return ESP_ERR_INVALID_STATE;
         target_=esp_ota_get_next_update_partition(nullptr);
@@ -53,7 +53,7 @@ public:
         mbedtls_md_free(&md_);mbedtls_md_init(&md_);
         const auto* info=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
         if(!info||mbedtls_md_setup(&md_,info,0)||mbedtls_md_starts(&md_))return ESP_FAIL;
-        auto e=esp_ota_begin(target_,length,&handle_);if(e!=ESP_OK)return e;
+        auto e=esp_ota_begin(target_,sequential?OTA_WITH_SEQUENTIAL_WRITES:length,&handle_);if(e!=ESP_OK)return e;
         active_=true;length_=length;written_=0;expected_=digest;return ESP_OK;
     }
     esp_err_t write(const void* data,size_t n){
@@ -85,6 +85,8 @@ public:
     }
     void abort(){if(active_)esp_ota_abort(handle_);active_=false;staged_=false;written_=length_=0;target_=nullptr;}
     bool staged()const{return staged_;}
+    bool active()const{return active_;}
+    size_t written()const{return written_;}
     size_t length()const{return length_;}
     const Digest& digest()const{return expected_;}
 private:
