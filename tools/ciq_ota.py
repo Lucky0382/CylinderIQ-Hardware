@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local S3 research OTA client. No automatic activation or confirmation."""
+"""Local CylinderIQ S3/C6 research OTA client. No automatic activation or confirmation."""
 import argparse
 import getpass
 import hashlib
@@ -26,10 +26,12 @@ def main():
     p.add_argument("action", choices=["status", "upload", "activate", "confirm", "discard"])
     p.add_argument("image", nargs="?", type=Path)
     p.add_argument("--base", default="http://192.168.4.1")
+    p.add_argument("--target", choices=["s3", "c6"], default="s3")
     args = p.parse_args()
     base = args.base.rstrip("/")
-    status = request(base, "status")
-    if status.get("target") != "ciq-s3":
+    prefix = "" if args.target == "s3" else "c6/"
+    status = request(base, prefix + "status")
+    if status.get("target") != "ciq-" + args.target:
         raise SystemExit("Wrong device target")
     if args.action == "status":
         print(json.dumps(status, indent=2))
@@ -57,12 +59,13 @@ def main():
             print("Confirm only after checking sensor acquisition, archives and communications.")
             length, digest = 0, bytes(32)
         else:
-            if not status.get("staged"):
-                raise SystemExit("No staged image")
+            if not status.get("staged") and not (args.action == "discard" and status.get("active")):
+                raise SystemExit("No staged image or discardable transfer")
             length = int(status["staged_bytes"])
             digest = bytes.fromhex(status["staged_sha256"])
             print(f"Staged image: {length} bytes, SHA256 {digest.hex()}")
-        if input(f"Type {args.action.upper()} to proceed: ") != args.action.upper():
+        confirmation = f"{args.action.upper()} {args.target.upper()}"
+        if input(f"Type {confirmation} to proceed: ") != confirmation:
             raise SystemExit("Cancelled")
     try:
         key = bytes.fromhex(getpass.getpass("Device maintenance key (hex): "))
@@ -74,12 +77,14 @@ def main():
     if len(challenge) != 16 or len(digest) != 32:
         raise SystemExit("Invalid device status")
     action_id = {"upload": 1, "activate": 2, "confirm": 3, "discard": 4}[args.action]
+    if args.target == "c6":
+        action_id += 10
     mac = hmac.new(key, b"CIQOTA1" + bytes([action_id]) + challenge +
                    struct.pack("<Q", length) + digest, hashlib.sha256).hexdigest()
     headers = {"X-CIQ-Auth": mac, "X-CIQ-SHA256": digest.hex(),
                "Content-Type": "application/octet-stream"}
     try:
-        print(json.dumps(request(base, args.action, body, headers), indent=2))
+        print(json.dumps(request(base, prefix + args.action, body, headers), indent=2))
     except urllib.error.HTTPError as exc:
         raise SystemExit(f"HTTP {exc.code}: {exc.read(4096).decode(errors='replace')}")
     except urllib.error.URLError as exc:
