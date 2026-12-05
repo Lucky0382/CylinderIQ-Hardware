@@ -61,8 +61,8 @@ static void calc_task(void *arg)
     (void)arg;
     ESP_LOGI(TAG, "Calc task started");
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
         calc_run();
+        vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);
     }
 }
 
@@ -89,6 +89,7 @@ extern "C" void app_main(void)
 
     // ── 2. Sensors ───────────────────────────────────────────
     sensors_init();
+    calc_init();
 
     // ── 3. UART bridge ───────────────────────────────────────
     uart_bridge_init();
@@ -104,7 +105,7 @@ extern "C" void app_main(void)
     ble_server_init();
 
     // ── 7. Hardware Commissioning Buttons ─────────────────────
-    buttons_init();
+    // Legacy pairing/toggle buttons not started in monitoring-only research build.
 
     // ── 5-9. FreeRTOS tasks ──────────────────────────────────
     // sensor_task: one-wire is slow (750 ms/cycle), pin to core 0
