@@ -22,10 +22,30 @@ int main() {
     assert(!thermal_estimate(60,20,true,NAN,120).valid);
     assert(!thermal_estimate(60,20,true,50,0).valid);
     FlowGate operating;
+    assert(GateConfig{}.target_c==42);
     auto op = operating.update(0,true,false,sample(0,60,20));
-    assert(op.displayed.valid && op.displayed.litres == 30);
+    assert(op.displayed.valid && op.displayed.litres == 54);
     op = operating.update(1000,true,true,sample(1000,65,20));
-    assert(op.held && op.displayed.litres == 30 && op.raw.litres == 40);
+    assert(op.held && op.displayed.litres == 54 && std::fabs(op.raw.litres-120.0*23/45)<1e-9);
+    ThresholdBank bank;
+    auto results=bank.update(0,true,false,sample(0,56,32));
+    const double expected[]={105,80,70,55,30};
+    for(size_t i=0;i<comparison_count;++i) {
+        assert(results[i].displayed.valid && std::fabs(results[i].displayed.litres-expected[i])<1e-9);
+    }
+    results=bank.update(1000,true,true,sample(1000,60,20));
+    for(size_t i=0;i<comparison_count;++i) {
+        assert(results[i].held && std::fabs(results[i].displayed.litres-expected[i])<1e-9);
+    }
+    results=bank.update(2000,true,false,sample(2000,55,25));
+    for(uint64_t t=3000;t<=22000;t+=1000)
+        results=bank.update(t,true,false,sample(t,55,25));
+    for(size_t i=0;i<comparison_count;++i) {
+        assert(!results[i].held && results[i].displayed.valid);
+        assert(std::fabs(results[i].displayed.litres-120*(55-comparison_targets[i])/30)<1e-9);
+    }
+    results=bank.update(26000,true,false,sample(22000,55,25));
+    for(auto& result:results)assert(!result.displayed.valid && !result.raw.valid);
     GateConfig legacy; legacy.target_c = 35;
     FlowGate gate(legacy);
     auto r = gate.update(0,true,false,sample(0));
