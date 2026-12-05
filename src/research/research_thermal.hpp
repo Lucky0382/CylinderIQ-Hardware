@@ -8,12 +8,19 @@ struct Estimate { bool valid; double litres; };
 inline Estimate invalid_estimate() { return {false, NAN}; }
 inline bool temperature_ok(double t) { return std::isfinite(t) && t >= -55 && t <= 125; }
 
-// Exact valid-input HA reference, including round-to-even at half litres.
-// Missing/stale inputs are deliberately invalid, not HA's float(0) fallback.
-inline Estimate ha_reference(double outlet, double inlet, bool fresh) {
+// Unrounded operational candidate; target and cylinder capacity are explicit.
+// Missing/stale inputs are invalid, not HA's float(0) fallback.
+inline Estimate thermal_estimate(double outlet, double inlet, bool fresh, double target_c, double capacity_l) {
     if (!fresh || !temperature_ok(outlet) || !temperature_ok(inlet)) return invalid_estimate();
-    if (outlet <= 35 || outlet <= inlet) return {true, 0};
-    const double x = std::min(120.0, 120.0 * ((outlet - 35.0) / (outlet - inlet)));
+    if (!std::isfinite(target_c) || target_c < 35 || target_c > 65 || !std::isfinite(capacity_l) || capacity_l <= 0) return invalid_estimate();
+    if (outlet <= target_c || outlet <= inlet) return {true, 0};
+    return {true, std::min(capacity_l, capacity_l * ((outlet - target_c) / (outlet - inlet)))};
+}
+// Exact valid-input HA reference, rounded to even at half litres.
+inline Estimate ha_reference(double outlet, double inlet, bool fresh) {
+    const Estimate e = thermal_estimate(outlet, inlet, fresh, 35.0, 120.0);
+    if (!e.valid) return e;
+    const double x = e.litres;
     const double whole = std::floor(x), fraction = x - whole;
     return {true, whole + (fraction > 0.5 || (fraction == 0.5 && std::fmod(whole, 2.0) != 0) ? 1.0 : 0.0)};
 }
@@ -29,6 +36,8 @@ struct GateConfig {
     uint64_t timeout_ms = 240000;
     uint64_t max_sample_gap_ms = 3000;
     double band_c = 0.35;
+    double target_c = 50.0;
+    double capacity_l = 120.0;
 };
 enum class Phase { idle, flowing, settling, flow_unknown };
 struct GateOutput {
@@ -44,7 +53,7 @@ public:
     explicit FlowGate(GateConfig c = {}) : c_(c) {}
     GateOutput update(uint64_t now, bool flow_known, bool flow, const ThermalSample& s) {
         const bool usable = s.fresh && s.ms <= now && now - s.ms <= c_.max_sample_gap_ms;
-        const Estimate raw = ha_reference(s.outlet, s.inlet, usable);
+        const Estimate raw = thermal_estimate(s.outlet, s.inlet, usable, c_.target_c, c_.capacity_l);
         const bool all_valid = raw.valid && temperature_ok(s.mains);
         const bool config_ok = c_.stable_ms > 0 && c_.max_sample_gap_ms > 0 &&
             c_.timeout_ms >= std::max(c_.min_hold_ms, c_.stable_ms) &&
