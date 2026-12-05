@@ -507,7 +507,7 @@ esp_err_t sensors_registry_assign(const Rom& rom,Role role,uint32_t expected_rev
     if(s_storage_ok&&expected_revision==s_revision&&s_revision!=UINT32_MAX) {
         *next=s_registry;
         if(next->assign(rom,role)&&next->label(rom,name,location)&&
-           next->configure(rom,enabled,logging,offset,interval)) {
+           next->configure(rom,enabled,logging,std::round(offset*1000.0)/1000.0,interval)) {
             next->invalidate_all(); // no prior sample attributed to a new role
             err=registry_save(*next,s_revision+1);
             if(err==ESP_OK){s_registry=*next;++s_revision;s_from_nvs=true;}
