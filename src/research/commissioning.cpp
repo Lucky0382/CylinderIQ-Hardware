@@ -9,13 +9,16 @@
 #include <cstdio>
 
 namespace ciq {
+// External enclosure-mounted normally-open button, wired to GND.
+// GPIO4 is reserved from OneWire and legacy button tasks remain disabled.
+static constexpr gpio_num_t commissioning_pin=GPIO_NUM_4;
 static CommissioningGesture gesture;
 static CommissioningGate gate;
 static SemaphoreHandle_t lock=nullptr;
 static uint64_t now_ms(){return static_cast<uint64_t>(esp_timer_get_time()/1000);}
 static void commissioning_task(void*) {
     for(;;) {
-        if(gesture.update(gpio_get_level(GPIO_NUM_0)==0,now_ms())) {
+        if(gesture.update(gpio_get_level(commissioning_pin)==0,now_ms())) {
             uint8_t random[16];esp_fill_random(random,sizeof(random));
             char token[33]{};
             for(size_t i=0;i<sizeof(random);++i)
@@ -34,7 +37,7 @@ static void commissioning_task(void*) {
 esp_err_t commissioning_init() {
     if(lock)return ESP_ERR_INVALID_STATE;
     gpio_config_t cfg{};
-    cfg.pin_bit_mask=1ULL<<GPIO_NUM_0;
+    cfg.pin_bit_mask=1ULL<<commissioning_pin;
     cfg.mode=GPIO_MODE_INPUT;
     cfg.pull_up_en=GPIO_PULLUP_ENABLE;
     cfg.pull_down_en=GPIO_PULLDOWN_DISABLE;
