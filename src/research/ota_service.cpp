@@ -292,4 +292,38 @@ esp_err_t ota_c6_activate_handler(httpd_req_t* req){return c6_action(req,12,"/re
 esp_err_t ota_c6_confirm_handler(httpd_req_t* req){return c6_action(req,13,"/research/ota/confirm");}
 esp_err_t ota_c6_discard_handler(httpd_req_t* req){return c6_action(req,14,"/research/ota/discard");}
 
+esp_err_t ota_tap_frame_handler(httpd_req_t* req){
+    // A bounded ASCII envelope: canonical IEEE[16], colon, hex radio frame.
+    // Authenticate every frame against the S3 key as well as the leaf's own
+    // independent HMAC for firmware begin and control operations.
+    if(req->content_len<63||req->content_len>139||((req->content_len-17)%2))
+        return reject(req,"400 Bad Request","{\"error\":\"frame_length\"}");
+    char body[140]{};size_t received=0;
+    while(received<req->content_len){
+        const int n=httpd_req_recv(req,body+received,req->content_len-received);
+        if(n<=0)return reject(req,"400 Bad Request","{\"error\":\"body\"}");
+        received+=static_cast<size_t>(n);
+    }
+    if(strlen(body)!=received||body[16]!=':')return reply(req,"400 Bad Request","{\"error\":\"frame\"}");
+    for(size_t i=0;i<received;++i)if(i!=16&&digit(body[i])<0)
+        return reply(req,"400 Bad Request","{\"error\":\"frame_hex\"}");
+    Digest digest{};
+    const auto* md=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if(!md||mbedtls_md(md,reinterpret_cast<const uint8_t*>(body),received,digest.data()))
+        return reply(req,"500 Internal Server Error","{\"error\":\"hash\"}");
+    if(!authorize(req,21,received,digest))return reply(req,"403 Forbidden","{\"error\":\"authorization\"}");
+    if(iqota::trial_pending()||writer.staged())return reply(req,"409 Conflict","{\"error\":\"s3_update_pending\"}");
+    auto state=c6_status();
+    if(!state)return reply(req,"503 Service Unavailable","{\"error\":\"c6_unavailable\"}");
+    if(!flag(state,"ready")||flag(state,"active")||flag(state,"staged")||flag(state,"trial_pending"))
+        return reply(req,"409 Conflict","{\"error\":\"c6_update_pending\"}");
+    int status=503;auto result=c6_call("POST","/research/ota/tap/frame",body,status);
+    if(status!=200||!result)return reply(req,"502 Bad Gateway","{\"error\":\"tapota_reply_unconfirmed\",\"inspect_status\":true}");
+    const auto* frame=field(result,"frame");
+    if(!cJSON_IsString(frame))return reply(req,"502 Bad Gateway","{\"error\":\"reply_frame\"}");
+    char challenge[33];hex(nonce.data(),nonce.size(),challenge);
+    cJSON_AddStringToObject(result.get(),"challenge",challenge);
+    return json_reply(req,result);
+}
+
 }
