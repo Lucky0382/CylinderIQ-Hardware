@@ -6,6 +6,7 @@
 #include "research/tapiq_runtime.hpp"
 #include "research/ota_receiver.hpp"
 #include "research/tapota_relay.hpp"
+#include "../src/research/diagnostics.hpp"
 
 #include <string.h>
 #include <stdio.h>
@@ -177,6 +178,23 @@ void switch_control_dispatch(const char *method,
     if(ciq::tapota_uart_dispatch(method,path,body,out_status,out_body))return;
     if(ciq::ota_uart_dispatch(method,path,body,out_status,out_body))return;
 
+    if(!strcmp(method,"GET")&&!strcmp(path,"/research/diagnostics")){
+        auto* obj=ciqdiag::snapshot("ciq-c6",true);
+        if(!obj){*out_status=503;return;}
+        bool online=false;uint16_t pan=0;uint8_t channel=0;
+        zigbee_coord_get_network_info(&pan,&channel,&online);
+        unsigned total=0;zb_discovered_t first{};
+        zigbee_coord_inventory(0,&first,1,&total);
+        cJSON_AddBoolToObject(obj,"zigbee_online",online);
+        if(online){cJSON_AddNumberToObject(obj,"zigbee_pan",pan);cJSON_AddNumberToObject(obj,"zigbee_channel",channel);}
+        else{cJSON_AddNullToObject(obj,"zigbee_pan");cJSON_AddNullToObject(obj,"zigbee_channel");}
+        cJSON_AddNumberToObject(obj,"inventory_count",total);
+        const auto roles=zigbee_coord_roles_get();
+        cJSON_AddBoolToObject(obj,"roles_storage_ok",roles.storage_ok);
+        cJSON_AddNumberToObject(obj,"roles_revision",roles.revision);
+        *out_body=cJSON_PrintUnformatted(obj);cJSON_Delete(obj);
+        *out_status=*out_body?200:503;return;
+    }
     // Research mapping is independent of legacy slot control.
     if(strcmp(path,"/research/roles")==0) {
         if(strcmp(method,"GET")==0) {
