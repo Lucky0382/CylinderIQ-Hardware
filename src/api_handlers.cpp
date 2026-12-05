@@ -509,7 +509,9 @@ static char *handle_post_sensor_gpio(const char *body, int *status)
         return make_error("missing numeric pin");
     }
     int pin = j_pin->valueint;
+    bool allowed = j_pin->valuedouble == static_cast<double>(pin) && sensors_gpio_allowed(pin);
     cJSON_Delete(root);
+    if (!allowed) { *status = 400; return make_error("reserved or unsupported OneWire GPIO"); }
     sensors_set_gpio(pin);
     char buf[64];
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"active_gpio\":%d}", pin);
