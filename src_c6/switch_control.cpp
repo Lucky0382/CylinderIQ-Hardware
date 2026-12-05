@@ -5,6 +5,7 @@
 #include "zigbee_coord.h"
 #include "research/tapiq_runtime.hpp"
 #include "research/ota_receiver.hpp"
+#include "research/tapota_relay.hpp"
 
 #include <string.h>
 #include <stdio.h>
@@ -173,6 +174,7 @@ void switch_control_dispatch(const char *method,
     *out_status = 200;
     *out_body = NULL;
 
+    if(ciq::tapota_uart_dispatch(method,path,body,out_status,out_body))return;
     if(ciq::ota_uart_dispatch(method,path,body,out_status,out_body))return;
 
     // Research mapping is independent of legacy slot control.
