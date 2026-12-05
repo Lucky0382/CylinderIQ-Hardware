@@ -7,6 +7,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include <algorithm>
 #include <atomic>
 #include <new>
@@ -58,6 +59,44 @@ void tap_raw_archive_ingest(const char* hex){
     entry.received_ms=received;
     if(link.accept(r)&&!ring->append(entry))++dropped;
     xSemaphoreGive(mutex);
+}
+ThermalScan tap_thermal_scan(const Ieee& ieee,const tapiq::SampleRom& rom,uint64_t leaf_boot,
+    uint64_t start,uint64_t stop,OutletPath path,double threshold,double ambient){
+    ThermalScan result;
+    if(!ring||!mutex||!leaf_boot||start>=stop||stop-start>900000)return result;
+    constexpr size_t chunk=8;
+    auto* entries=new(std::nothrow) Ring::Entry[chunk];if(!entries)return result;
+    xSemaphoreTake(mutex,portMAX_DELAY);result.oldest=ring->oldest();result.newest=ring->newest();xSemaphoreGive(mutex);
+    result.available=true;
+    OutletThermal detector(start,stop,path,threshold,ambient);
+    uint64_t cursor=result.oldest?result.oldest-1:0;
+    bool intact=true;unsigned passes=0;
+    while(cursor<result.newest){
+        xSemaphoreTake(mutex,portMAX_DELAY);
+        auto page=ring->read(cursor,entries,chunk);
+        xSemaphoreGive(mutex);
+        if(!page.valid||page.lost||!page.count){intact=false;break;}
+        for(size_t i=0;i<page.count&&entries[i].seq<=result.newest;++i){
+            TapRaw r;const auto& f=entries[i].value.frame;
+            if(!decode_tap_raw(f.bytes.data(),f.size,r)){intact=false;break;}
+            if(r.kind!=1||r.ieee!=ieee||r.sample.boot!=leaf_boot)continue;
+            const auto& b=r.sample;
+            if(b.attempt_ms<start&&start-b.attempt_ms>thermal_baseline_max_ms+65535)continue;
+            if(b.attempt_ms>stop&&b.attempt_ms-stop>thermal_cooling_window_ms)continue;
+            ThermalPoint p{b.seq,b.attempt_ms,0,false};
+            for(unsigned j=0;j<b.count;++j){const auto& q=b.readings[j];if(q.rom!=rom)continue;
+                p.ms=b.attempt_ms+q.read_delta;p.c=double(q.raw16)/16.0;p.valid=b.scan_ok&&q.quality==0;break;}
+            detector.add(p);++result.matched;
+        }
+        if(!intact)break;
+        cursor=page.next_cursor;
+        if(++passes%16==0)vTaskDelay(1); // avoid monopolizing HTTP core during a full ring scan
+    }
+    delete[] entries;
+    result.complete_scan=intact;
+    result.arrival=detector.arrival();result.cooling=detector.cooling();
+    if(!intact){result.arrival.quality=ThermalQuality::gap;result.cooling.quality=ThermalQuality::gap;}
+    return result;
 }
 cJSON* tap_raw_archive_status(){
     if(!mutex)return nullptr;

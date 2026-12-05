@@ -20,6 +20,7 @@
 #include "research/tap_event_store.hpp"
 #include "research/clock_archive.hpp"
 #include "research/calibration_runtime.hpp"
+#include "research/thermal_analysis.hpp"
 #include "research/tap_raw_archive.hpp"
 #include "research/tap_event_ledger.hpp"
 #include "esp_timer.h"
@@ -762,7 +763,8 @@ static esp_err_t handler_calibration_page(httpd_req_t* req){
         auto parse=[&](const char* k,unsigned& out){const auto e=httpd_query_key_value(query,k,value,sizeof(value));if(e==ESP_ERR_NOT_FOUND)return true;
             if(e!=ESP_OK||!value[0])return false;
             unsigned n=0;for(const char* p=value;*p;++p){if(*p<'0'||*p>'9'||n>64)return false;n=n*10+unsigned(*p-'0');}
-            if(n>64)return false;out=n;return true;};
+            if(n>64)return false;
+            out=n;return true;};
         if(!parse("after",after)||!parse("limit",limit)||!limit||limit>8)return send_json_response(req,400,"{}");
     }
     auto* o=ciq::calibration_page(after,limit);if(!o)return send_json_response(req,503,"{}");
@@ -770,7 +772,20 @@ static esp_err_t handler_calibration_page(httpd_req_t* req){
     char* result=cJSON_PrintUnformatted(o);cJSON_Delete(o);httpd_resp_set_hdr(req,"Cache-Control","no-store");
     auto e=send_json_response(req,result?status:503,result);free(result);return e;
 }
+static esp_err_t handler_thermal_analysis(httpd_req_t* req){
+    char token[33]{};if(!commissioning_token(req,token))return commissioning_denied(req);
+    if(!req->content_len||req->content_len>1024)return send_json_response(req,400,"{}");
+    std::unique_ptr<char[]> body(new(std::nothrow) char[req->content_len+1]);if(!body)return send_json_response(req,503,"{}");
+    size_t n=0;while(n<req->content_len){const int r=httpd_req_recv(req,body.get()+n,req->content_len-n);if(r<=0)return send_json_response(req,400,"{}");n+=size_t(r);}
+    if(memchr(body.get(),0,n))return send_json_response(req,400,"{}");
+    body[n]=0;std::unique_ptr<cJSON,decltype(&cJSON_Delete)> root(cJSON_ParseWithOpts(body.get(),nullptr,1),&cJSON_Delete);
+    if(!ciq::commissioning_authorized(token))return commissioning_denied(req);
+    int status=503;auto* o=ciq::thermal_analysis(root.get(),status);if(!o)return send_json_response(req,503,"{}");
+    char* result=cJSON_PrintUnformatted(o);cJSON_Delete(o);httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    auto e=send_json_response(req,result?status:503,result);free(result);return e;
+}
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/calibration/analyse", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/lock", .method = HTTP_POST, .handler = handler_calibration_write, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/measure", .method = HTTP_POST, .handler = handler_calibration_write, .user_ctx = reinterpret_cast<void*>(1) },
     { .uri = "/api/v1/calibration/page", .method = HTTP_GET, .handler = handler_calibration_page, .user_ctx = NULL },
