@@ -334,3 +334,15 @@ bool uart_bridge_commission_c6(const char* path,const char* body,int* status,cha
                strcmp(path,"/research/join/close"))){*status=403;*response=nullptr;return false;}
     return request_c6("POST",path,body,status,response);
 }
+
+bool uart_bridge_ota_c6(const char* method,const char* path,const char* body,int* status,char** response){
+    if(!status||!response)return false;
+    *status=403;*response=nullptr;
+    if(!method||!path)return false;
+    if(!strcmp(method,"GET")&&!strcmp(path,"/research/ota/status"))return request_c6(method,path,body,status,response);
+    if(strcmp(method,"POST"))return false;
+    if(strcmp(path,"/research/ota/begin")&&strcmp(path,"/research/ota/chunk")&&
+       strcmp(path,"/research/ota/finish")&&strcmp(path,"/research/ota/discard")&&
+       strcmp(path,"/research/ota/activate")&&strcmp(path,"/research/ota/confirm"))return false;
+    return request_c6(method,path,body,status,response);
+}
