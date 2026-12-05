@@ -24,6 +24,9 @@
 #include "research/metering.hpp"
 #include "research/report_plan.hpp"
 #include "research/tapiq_runtime.hpp"
+#include "../src/research/tap_event_ledger.hpp"
+#include "uart_proxy.h"
+#include <cstdio>
 #include "research/tapota_relay.hpp"
 #include "esp_zigbee_attribute.h"
 #include "esp_zigbee_cluster.h"
@@ -79,6 +82,7 @@ static ciq::MeterState s_meters[32];
 static ciq::TapReceiver s_tapiq[32];
 struct TapOtaReply {ciq::Ieee ieee;tapota::Message message;};
 static QueueHandle_t s_tapota_replies=nullptr;
+static QueueHandle_t s_tap_events=nullptr;
 static ciq::SetupProgress s_setup[32];
 static constexpr ciq::ReportingPlan s_reporting{};
 static uint64_t s_last_identity[32]{};
@@ -344,8 +348,46 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
         }
     }
     xSemaphoreGive(s_state_mutex);
-    // Deliberately no application ACK until the S3 commits the durable record.
+    // Callback never writes flash or UART; leaf retries until durable S3 ACK.
+    if(accepted&&command==2){
+        const ciq::TapEventRecord r{ieee,event};
+        if(!s_tap_events||xQueueSend(s_tap_events,&r,0)!=pdTRUE)return ESP_ERR_NO_MEM;
+    }
     return accepted?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+static void tap_event_forward_task(void*){
+    for(;;){
+        ciq::TapEventRecord r;
+        if(xQueueReceive(s_tap_events,&r,portMAX_DELAY)!=pdTRUE)continue;
+        char hex[103],line[160];ciq::tap_record_hex(r,hex);
+        std::snprintf(line,sizeof(line),"{\"type\":\"tap_event_v1\",\"frame\":\"%s\"}",hex);
+        uart_proxy_send(line);
+    }
+}
+bool ciq::tap_event_acknowledge(const char* text){
+    TapEventRecord r;if(!parse_tap_record(text,r)||!s_state_mutex)return false;
+    if(!esp_zb_lock_acquire(pdMS_TO_TICKS(100)+1))return false;
+    uint16_t address=0xffff;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    if(s_coord_ready)for(size_t i=0;i<s_inventory.count();++i){
+        const auto& d=*s_inventory.at(i);const auto& v=s_tapiq[i].snapshot();
+        if(d.address_known&&d.ieee==r.ieee&&tapiq_model_verified(i)&&v.event_known&&
+            same_event(r,TapEventRecord{d.ieee,v.event})){address=d.address;break;}
+    }
+    xSemaphoreGive(s_state_mutex);
+    Ieee current{};
+    if(address&&address<0xfff8)esp_zb_ieee_address_by_short(address,current.data());
+    if(current!=r.ieee){esp_zb_lock_release();return false;}
+    const auto frame=tapiq::encode_ack(r.event.key);uint8_t octets[31]{30};
+    memcpy(octets+1,frame.data(),frame.size());
+    esp_zb_zcl_custom_cluster_cmd_req_t cmd{};
+    cmd.zcl_basic_cmd.dst_addr_u.addr_short=address;
+    cmd.zcl_basic_cmd.dst_endpoint=1;cmd.zcl_basic_cmd.src_endpoint=COORD_ENDPOINT;
+    cmd.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    cmd.profile_id=0x0104;cmd.cluster_id=tapiq::sample_cluster;
+    cmd.direction=ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;cmd.custom_cmd_id=5;
+    cmd.data.type=ESP_ZB_ZCL_ATTR_TYPE_OCTET_STRING;cmd.data.size=sizeof(octets);cmd.data.value=octets;
+    const auto tsn=esp_zb_zcl_custom_cluster_cmd_req(&cmd);esp_zb_lock_release();return tsn!=0xff;
 }
 bool ciq::tapota_exchange(const ciq::Ieee& ieee,const tapota::Message& request,tapota::Message& response){
     if(!s_tapota_replies||!s_state_mutex||!ciq::valid_ieee(ieee)||request.response)return false;
@@ -821,6 +863,10 @@ void zigbee_coord_init(void)
     configASSERT(s_state_mutex);
     s_tapota_replies=xQueueCreate(4,sizeof(TapOtaReply));
     configASSERT(s_tapota_replies);
+    s_tap_events=xQueueCreate(8,sizeof(ciq::TapEventRecord));
+    if(!s_tap_events||xTaskCreate(tap_event_forward_task,"tap_forward",3072,nullptr,3,nullptr)!=pdPASS){
+        s_tap_events=nullptr;ESP_LOGE(TAG,"TapIQ event forwarding unavailable");
+    }
     memset(s_sw, 0, sizeof(s_sw));
 
     load_research_roles();

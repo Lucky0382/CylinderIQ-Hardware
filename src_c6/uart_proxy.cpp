@@ -4,6 +4,7 @@
 
 #include "uart_proxy.h"
 #include "switch_control.h"
+#include "research/tapiq_runtime.hpp"
 #include <cmath>
 
 #include <string.h>
@@ -105,7 +106,10 @@ void uart_proxy_rx_task(void *arg)
                     continue;
                 }
 
-                if (strcmp(jtype->valuestring, "req") == 0) {
+                if (strcmp(jtype->valuestring,"tap_event_ack_v1")==0) {
+                    auto* frame=cJSON_GetObjectItemCaseSensitive(msg,"frame");
+                    if(cJSON_IsString(frame))ciq::tap_event_acknowledge(frame->valuestring);
+                } else if (strcmp(jtype->valuestring, "req") == 0) {
                     // Request from S3!
                     cJSON *jid     = cJSON_GetObjectItem(msg, "id");
                     cJSON *jmethod = cJSON_GetObjectItem(msg, "method");

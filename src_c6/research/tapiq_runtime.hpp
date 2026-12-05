@@ -9,5 +9,6 @@ struct TapDeviceSnapshot {
     TapSnapshot data{};
 };
 // Bench-only discovery snapshot. Does not authorize heating or acknowledge events.
+bool tap_event_acknowledge(const char* frame);
 bool tap_device_snapshot(unsigned index,TapDeviceSnapshot& out,unsigned& total);
 }

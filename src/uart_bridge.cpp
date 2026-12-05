@@ -5,6 +5,7 @@
 #include "uart_bridge.h"
 #include "api_handlers.h"
 #include "calculations.h"
+#include "research/tap_event_store.hpp"
 #include "esp_random.h"
 #include <cmath>
 
@@ -76,6 +77,7 @@ void uart_bridge_init(void)
     ESP_ERROR_CHECK(uart_driver_install(UART_BRIDGE_PORT,
                                         UART_BRIDGE_BUF, 0,
                                         0, NULL, 0));
+    ciq::tap_event_init();
     ESP_LOGI(TAG, "UART1 TX=%d RX=%d @ %d baud", UART_BRIDGE_TX_PIN, UART_BRIDGE_RX_PIN, UART_BRIDGE_BAUD);
 }
 
@@ -175,6 +177,11 @@ void uart_bridge_rx_task(void *arg)
                 continue;
             }
 
+            if (strcmp(jtype->valuestring,"tap_event_v1")==0) {
+                auto* frame=cJSON_GetObjectItemCaseSensitive(msg,"frame");
+                if(cJSON_IsString(frame))ciq::tap_event_enqueue(frame->valuestring);
+                cJSON_Delete(msg);continue;
+            }
             if (strcmp(jtype->valuestring,"res")==0) {
                 uint32_t id=0;
                 auto* status=cJSON_GetObjectItemCaseSensitive(msg,"status");

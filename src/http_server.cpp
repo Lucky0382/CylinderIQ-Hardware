@@ -17,6 +17,7 @@
 #include <cmath>
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
+#include "research/tap_event_store.hpp"
 #include "esp_timer.h"
 #include <memory>
 #include <new>
@@ -631,6 +632,7 @@ static esp_err_t handler_diagnostics_s3(httpd_req_t* req){
     if(!obj)return send_json_response(req,503,"{}");
     diagnostic_archive(obj,"archive",ciq::archive_info());
     diagnostic_archive(obj,"raw",ciq::raw_archive_info());
+    auto* events=ciq::tap_event_status();if(events)cJSON_AddItemToObject(obj,"tap_events",events);
     auto* health=cJSON_AddObjectToObject(obj,"sensor_health");
     if(health){
         const auto calc=calc_get();
@@ -664,7 +666,31 @@ static esp_err_t handler_diagnostics_c6(httpd_req_t* req){
     free(body);return e;
 }
 
+static esp_err_t handler_tap_event_page(httpd_req_t* req){
+    unsigned after=0,limit=16;char query[96]{},value[20]{};
+    if(httpd_req_get_url_query_len(req)){
+        if(httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK)return send_json_response(req,400,"{}");
+        const auto parse=[&](const char* key,unsigned& out,unsigned max){
+            const auto e=httpd_query_key_value(query,key,value,sizeof(value));
+            if(e==ESP_ERR_NOT_FOUND)return true;
+            if(e!=ESP_OK||!value[0])return false;
+            unsigned v=0;for(const char* p=value;*p;++p){
+                if(*p<'0'||*p>'9'||v>max/10)return false;
+                v=v*10+unsigned(*p-'0');if(v>max)return false;
+            }
+            out=v;return true;
+        };
+        if(!parse("after",after,128)||!parse("limit",limit,16)||!limit)return send_json_response(req,400,"{}");
+    }
+    auto* obj=ciq::tap_event_page(after,limit);
+    if(!obj)return send_json_response(req,503,"{}");
+    int status=cJSON_IsTrue(cJSON_GetObjectItem(obj,"cursor_valid"))?200:409;
+    char* body=cJSON_PrintUnformatted(obj);cJSON_Delete(obj);
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    auto e=send_json_response(req,body?status:503,body);free(body);return e;
+}
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/research/events", .method = HTTP_GET, .handler = handler_tap_event_page, .user_ctx = NULL },
     { .uri = "/api/v1/diagnostics/s3", .method = HTTP_GET, .handler = handler_diagnostics_s3, .user_ctx = NULL },
     { .uri = "/api/v1/diagnostics/c6", .method = HTTP_GET, .handler = handler_diagnostics_c6, .user_ctx = NULL },
     // Dedicated authenticated OTA routes; no generic POST forwarding.
