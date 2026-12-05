@@ -343,6 +343,7 @@ bool uart_bridge_ota_c6(const char* method,const char* path,const char* body,int
     if(strcmp(method,"POST"))return false;
     if(strcmp(path,"/research/ota/begin")&&strcmp(path,"/research/ota/chunk")&&
        strcmp(path,"/research/ota/finish")&&strcmp(path,"/research/ota/discard")&&
-       strcmp(path,"/research/ota/activate")&&strcmp(path,"/research/ota/confirm"))return false;
+       strcmp(path,"/research/ota/activate")&&strcmp(path,"/research/ota/confirm")&&
+       strcmp(path,"/research/ota/tap/frame"))return false;
     return request_c6(method,path,body,status,response);
 }
