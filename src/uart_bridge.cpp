@@ -235,6 +235,12 @@ void uart_bridge_push_task(void *arg)
         cJSON_AddNumberToObject(sensors, "cylinder_inlet",  r.cylinder_inlet);
         cJSON_AddNumberToObject(sensors, "mains_supply",    r.mains_supply);
         cJSON_AddNumberToObject(sensors, "usable_hot_litres", r.usable_litres);
+        cJSON_AddBoolToObject(sensors,"valid",r.valid);
+        cJSON_AddBoolToObject(sensors,"held",r.held);
+        cJSON_AddBoolToObject(sensors,"flow_known",r.flow_known);
+        if(r.flow_known)cJSON_AddBoolToObject(sensors,"flow_active",r.flow_active);
+        else cJSON_AddNullToObject(sensors,"flow_active");
+        cJSON_AddNumberToObject(sensors,"target_c",r.target_c);
         cJSON_AddNumberToObject(sensors, "hot_water_pct",   r.hot_pct);
         cJSON_AddNumberToObject(sensors, "showers_remaining", r.showers_remaining);
         cJSON_AddNumberToObject(sensors, "baths_remaining", r.baths_remaining);
@@ -266,7 +272,7 @@ bool uart_bridge_request_c6(const char *method,
     // This is a temporary commissioning restriction, not a thermal safety algorithm.
     if (!method || strcmp(method,"GET")!=0) {
         *out_status=503;
-        *out_body=strdup("{\"ok\":false,\"error\":\"monitor_only\"}");
+        *out_body=NULL;
         return false;
     }
     if (!s_c6_req_mutex) {
