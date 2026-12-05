@@ -22,6 +22,7 @@
 #include "research/device_inventory.hpp"
 #include "research/device_roles.hpp"
 #include "research/metering.hpp"
+#include "research/meter_archive_wire.hpp"
 #include "research/report_plan.hpp"
 #include "research/tapiq_runtime.hpp"
 #include "research/clock_relay.hpp"
@@ -91,6 +92,9 @@ struct ClockReply {ciq::Ieee ieee; iqclock::Response response;};
 static QueueHandle_t s_clock_replies=nullptr;
 static QueueHandle_t s_tap_events=nullptr;
 static QueueHandle_t s_tap_raw=nullptr;
+static QueueHandle_t s_meter_archive=nullptr;
+static uint64_t s_meter_seq=0;
+static std::atomic<uint32_t> s_meter_drops{0};
 static uint64_t s_raw_seq=0; // Zigbee callback is the sole producer
 static std::atomic<uint32_t> s_raw_drops{0};
 static ciq::SetupProgress s_setup[32];
@@ -287,7 +291,7 @@ unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned li
 // All received attributes are tied to the IEEE identity resolved by the stack,
 // not to a legacy immersion slot or an unverified short address.
 static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8_t dst,
-                                   uint16_t cluster,const esp_zb_zcl_attribute_t& attr) {
+                                   uint16_t cluster,const esp_zb_zcl_attribute_t& attr,ciq::MeterOrigin origin) {
     if(src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT||ep!=1||dst!=COORD_ENDPOINT)return;
     const uint16_t addr=src.u.short_addr;
     if(!addr||addr>=0xfff8)return;
@@ -299,8 +303,20 @@ static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8
     for(size_t i=0;i<s_inventory.count();++i) {
         const auto& d=*s_inventory.at(i);
         if(d.address_known&&d.address==addr&&d.ieee==ieee) {
-            ciq::meter_attribute(s_meters[i],cluster,attr.id,attr.data.type,
+            auto& state=s_meters[i];
+            const bool accepted=ciq::meter_attribute(state,cluster,attr.id,attr.data.type,
                                  attr.data.value,attr.data.size,now);
+            if(state.moes()&&attr.data.value&&ciq::meter_schema(cluster,attr.id,attr.data.type,attr.data.size)){
+                ciq::MeterRecord r;r.ieee=ieee;r.boot=ciqdiag::history_error==ESP_OK?ciqdiag::history.total:0;
+                r.seq=++s_meter_seq;r.rx_ms=now;r.queue_drops=s_meter_drops.load();r.role_revision=s_roles.revision;
+                r.role=uint8_t(!s_roles_storage_ok?ciq::MeterRole::unknown:ieee==s_roles.upper?ciq::MeterRole::upper:
+                    ieee==s_roles.lower?ciq::MeterRole::lower:ciq::MeterRole::unassigned);
+                r.origin=uint8_t(origin);r.cluster=cluster;r.attribute=attr.id;r.type=attr.data.type;r.width=uint8_t(attr.data.size);
+                r.flags=(accepted?ciq::meter_accepted:0)|(state.unit_known?ciq::meter_unit_known:0)|
+                    (state.unit_known&&state.kwh?ciq::meter_unit_kwh:0);
+                memcpy(r.raw.data(),attr.data.value,r.width);r.scale=ciq::meter_record_scale(state,cluster,attr.id);
+                if(!r.boot||!s_meter_archive||xQueueSend(s_meter_archive,&r,0)!=pdTRUE)++s_meter_drops;
+            }
             break;
         }
     }
@@ -398,6 +414,17 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
     return accepted?ESP_OK:ESP_ERR_INVALID_STATE;
 }
 uint32_t ciq::tap_raw_queue_drops(){return s_raw_drops.load();}
+uint32_t zigbee_coord_meter_archive_drops(void){return s_meter_drops.load();}
+static void meter_archive_forward_task(void*){
+    for(;;){
+        ciq::MeterRecord r;if(xQueueReceive(s_meter_archive,&r,portMAX_DELAY)!=pdTRUE)continue;
+        ciq::MeterBytes bytes{};char hex[137],line[190];
+        if(!ciq::encode_meter_record(r,bytes)){++s_meter_drops;continue;}
+        ciq::meter_hex(bytes,hex);
+        std::snprintf(line,sizeof(line),"{\"type\":\"meter_raw_v1\",\"frame\":\"%s\"}",hex);
+        uart_proxy_send(line);
+    }
+}
 static void tap_raw_forward_task(void*){
     for(;;){
         ciq::TapRaw r;if(xQueueReceive(s_tap_raw,&r,portMAX_DELAY)!=pdTRUE)continue;
@@ -535,12 +562,12 @@ static esp_err_t research_zcl_action(esp_zb_core_action_callback_id_t id,const v
     if(id==ESP_ZB_CORE_REPORT_ATTR_CB_ID) {
         const auto& m=*static_cast<const esp_zb_zcl_report_attr_message_t*>(message);
         if(m.status==ESP_ZB_ZCL_STATUS_SUCCESS)
-            accept_meter_attribute(m.src_address,m.src_endpoint,m.dst_endpoint,m.cluster,m.attribute);
+            accept_meter_attribute(m.src_address,m.src_endpoint,m.dst_endpoint,m.cluster,m.attribute,ciq::MeterOrigin::report);
     } else if(id==ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID) {
         const auto& m=*static_cast<const esp_zb_zcl_cmd_read_attr_resp_message_t*>(message);
         if(m.info.status==ESP_ZB_ZCL_STATUS_SUCCESS)
             for(auto* v=m.variables;v;v=v->next)if(v->status==ESP_ZB_ZCL_STATUS_SUCCESS)
-                accept_meter_attribute(m.info.src_address,m.info.src_endpoint,m.info.dst_endpoint,m.info.cluster,v->attribute);
+                accept_meter_attribute(m.info.src_address,m.info.src_endpoint,m.info.dst_endpoint,m.info.cluster,v->attribute,ciq::MeterOrigin::read_response);
     } else if(id==ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID) {
         const auto& m=*static_cast<const esp_zb_zcl_cmd_config_report_resp_message_t*>(message);
         ESP_LOGI(TAG,"Configure-report response cluster=0x%04x tsn=%u status=0x%02x",
@@ -950,6 +977,11 @@ void zigbee_coord_init(void)
     configASSERT(s_tapota_replies);
     s_clock_replies=xQueueCreate(4,sizeof(ClockReply));
     if(!s_clock_replies)ESP_LOGE(TAG,"Clock probes unavailable");
+    s_meter_archive=xQueueCreate(32,sizeof(ciq::MeterRecord));
+    if(!s_meter_archive||xTaskCreate(meter_archive_forward_task,"meter_raw",3072,nullptr,3,nullptr)!=pdPASS){
+        if(s_meter_archive)vQueueDelete(s_meter_archive);
+        s_meter_archive=nullptr;ESP_LOGE(TAG,"Meter archive forwarding unavailable");
+    }
     s_tap_raw=xQueueCreate(32,sizeof(ciq::TapRaw));
     if(!s_tap_raw||xTaskCreate(tap_raw_forward_task,"tap_raw",4096,nullptr,3,nullptr)!=pdPASS){
         s_tap_raw=nullptr;ESP_LOGE(TAG,"TapIQ raw forwarding unavailable");

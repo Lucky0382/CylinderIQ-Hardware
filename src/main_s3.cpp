@@ -30,6 +30,7 @@
 #include "research/calibration_runtime.hpp"
 #include "research/clock_archive.hpp"
 #include "research/tap_raw_archive.hpp"
+#include "research/meter_archive.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -123,6 +124,7 @@ extern "C" void app_main(void)
     ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
     ciq::raw_archive_init();
     ciq::tap_raw_archive_init();
+    ciq::meter_archive_init();
     // Start the response receiver before exposing any commissioning requests.
     const auto rx_ready=xTaskCreatePinnedToCore(uart_bridge_rx_task,"uart_rx",8192,nullptr,6,nullptr,1);
     configASSERT(rx_ready==pdPASS);

@@ -7,6 +7,7 @@
 #include "calculations.h"
 #include "research/tap_event_store.hpp"
 #include "research/tap_raw_archive.hpp"
+#include "research/meter_archive.hpp"
 #include "esp_random.h"
 #include <cmath>
 
@@ -177,6 +178,11 @@ void uart_bridge_rx_task(void *arg)
                 continue;
             }
 
+            if (strcmp(jtype->valuestring,"meter_raw_v1")==0) {
+                auto* frame=cJSON_GetObjectItemCaseSensitive(msg,"frame");
+                ciq::meter_archive_ingest(cJSON_IsString(frame)?frame->valuestring:nullptr);
+                cJSON_Delete(msg);continue;
+            }
             if (strcmp(jtype->valuestring,"tap_raw_v1")==0) {
                 auto* frame=cJSON_GetObjectItemCaseSensitive(msg,"frame");
                 ciq::tap_raw_archive_ingest(cJSON_IsString(frame)?frame->valuestring:nullptr);

@@ -22,6 +22,7 @@
 #include "research/calibration_runtime.hpp"
 #include "research/thermal_analysis.hpp"
 #include "research/tap_raw_archive.hpp"
+#include "research/meter_archive.hpp"
 #include "research/tap_event_ledger.hpp"
 #include "esp_timer.h"
 #include <memory>
@@ -639,6 +640,7 @@ static esp_err_t handler_diagnostics_s3(httpd_req_t* req){
     diagnostic_archive(obj,"raw",ciq::raw_archive_info());
     auto* events=ciq::tap_event_status();if(events)cJSON_AddItemToObject(obj,"tap_events",events);
     auto* raw=ciq::tap_raw_archive_status();if(raw)cJSON_AddItemToObject(obj,"tap_raw",raw);
+    auto* meter=ciq::meter_archive_status();if(meter)cJSON_AddItemToObject(obj,"meter_raw",meter);
     auto* health=cJSON_AddObjectToObject(obj,"sensor_health");
     if(health){
         const auto calc=calc_get();
@@ -716,7 +718,8 @@ static esp_err_t handler_clock_archive(httpd_req_t* req){
         if(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND)return send_json_response(req,400,"{}");
         if(!parse("after",after)||!parse("limit",limit)||!limit||limit>16)return send_json_response(req,400,"{}");
     }
-    auto* o=req->user_ctx!=nullptr?ciq::tap_raw_archive_page(boot,after,unsigned(limit)):ciq::clock_archive_page(boot,after,unsigned(limit));if(!o)return send_json_response(req,503,"{}");
+    auto* o=req->user_ctx==reinterpret_cast<void*>(2)?ciq::meter_archive_page(boot,after,unsigned(limit)):
+        req->user_ctx?ciq::tap_raw_archive_page(boot,after,unsigned(limit)):ciq::clock_archive_page(boot,after,unsigned(limit));if(!o)return send_json_response(req,503,"{}");
     const int status=cJSON_IsTrue(cJSON_GetObjectItem(o,"cursor_valid"))?200:409;
     char* body=cJSON_PrintUnformatted(o);cJSON_Delete(o);
     httpd_resp_set_hdr(req,"Cache-Control","no-store");
@@ -797,6 +800,7 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/clock/align", .method = HTTP_GET, .handler = handler_clock_align, .user_ctx = NULL },
     { .uri = "/api/v1/clock/page", .method = HTTP_GET, .handler = handler_clock_archive, .user_ctx = NULL },
     { .uri = "/api/v1/tap/raw/page", .method = HTTP_GET, .handler = handler_clock_archive, .user_ctx = reinterpret_cast<void*>(1) },
+    { .uri = "/api/v1/meter/raw/page", .method = HTTP_GET, .handler = handler_clock_archive, .user_ctx = reinterpret_cast<void*>(2) },
     { .uri = "/api/v1/research/events", .method = HTTP_GET, .handler = handler_tap_event_page, .user_ctx = NULL },
     { .uri = "/api/v1/diagnostics/s3", .method = HTTP_GET, .handler = handler_diagnostics_s3, .user_ctx = NULL },
     { .uri = "/api/v1/diagnostics/c6", .method = HTTP_GET, .handler = handler_diagnostics_c6, .user_ctx = NULL },

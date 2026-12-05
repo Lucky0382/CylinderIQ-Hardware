@@ -55,6 +55,7 @@ typedef struct {
     zb_meter_field_t fields[5];
 } zb_metering_t;
 bool zigbee_coord_metering(unsigned index,zb_metering_t* out,unsigned* total);
+uint32_t zigbee_coord_meter_archive_drops(void);
 unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned limit,unsigned* total);
 // Research role mapping, distinct from legacy slots; no relay actuation.
 typedef struct {
