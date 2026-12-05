@@ -63,12 +63,22 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddNumberToObject(s, "cylinder_inlet",    roundf(r->cylinder_inlet * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "mains_supply",      roundf(r->mains_supply * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "tundish",           roundf(r->tundish * 10.0f) / 10.0f);
-    cJSON_AddBoolToObject(  s, "leak",              r->leak_wet || r->leak_alert);
-    cJSON_AddBoolToObject(  s, "leak_wet",          r->leak_wet);
-    cJSON_AddBoolToObject(  s, "leak_alert",        r->leak_alert);
-    cJSON_AddBoolToObject(  s, "tundish_alert",     r->tundish_alert);
+    cJSON_AddNullToObject(s, "leak");
+    cJSON_AddNullToObject(s, "leak_wet");
+    cJSON_AddNullToObject(s, "leak_alert");
+    cJSON_AddNullToObject(s, "tundish_alert");
     cJSON_AddNumberToObject(s, "tundish_surge_delta", roundf(r->tundish_surge_delta * 10.0f) / 10.0f);
-    cJSON_AddBoolToObject(  s, "flow_active",       r->flow_active);
+    cJSON_AddBoolToObject(s, "flow_known", r->flow_known);
+    if(r->flow_known)cJSON_AddBoolToObject(s, "flow_active", r->flow_active);
+    else cJSON_AddNullToObject(s, "flow_active");
+    cJSON_AddBoolToObject(s, "held", r->held);
+    cJSON_AddBoolToObject(s, "settling_timeout", r->settling_timeout);
+    cJSON_AddBoolToObject(s, "valid", r->valid);
+    cJSON_AddNumberToObject(s, "phase", r->phase);
+    cJSON_AddNumberToObject(s, "ha_reference_35c_litres", r->ha_reference_litres);
+    cJSON_AddNumberToObject(s, "raw_50c_litres", r->actual_usable_litres);
+    cJSON_AddStringToObject(s, "leak_status", "not_installed");
+    cJSON_AddStringToObject(s, "actuator_mode", "monitor_only");
     cJSON_AddNumberToObject(s, "flow_rate",         roundf(r->flow_rate_lpm * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "snapshot_usable",   roundf(r->snapshot_usable * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "usable_hot_litres", roundf(r->usable_litres * 10.0f) / 10.0f);
@@ -77,8 +87,8 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddNumberToObject(s, "baths_remaining",   roundf(r->baths_remaining * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "recovery_min",      roundf(r->recovery_min));
     cJSON_AddNumberToObject(s, "cost_pence",        roundf(r->cost_pence * 10.0f) / 10.0f);
-    cJSON_AddNumberToObject(s, "desired_temp",      roundf(nvs_get_desired_temp() * 10.0f) / 10.0f);
-    cJSON_AddNumberToObject(s, "tank_size",         (double)nvs_get_tank_size());
+    cJSON_AddNumberToObject(s, "desired_temp",      r->target_c);
+    cJSON_AddNumberToObject(s, "tank_size",         r->capacity_l);
     return s;
 }
 
@@ -112,7 +122,7 @@ static cJSON *build_profile_json(int pid)
 static char *handle_get_sensors(void)
 {
     calc_result_t r = calc_get();
-    if (!r.valid) return make_error("sensor data not yet available");
+    // Invalid and held states are transmitted explicitly.
     return json_to_str(build_sensors_json(&r));
 }
 
@@ -345,32 +355,6 @@ static char *handle_post_energy(const char *body, int *status)
     return strdup("{\"ok\":true}");
 }
 
-// POST /learn/start  body: {"profile_id":0,"preset":0}
-// V2 records water level at start — actual learning stored externally
-static float s_learn_water_start = 0.0f;
-
-static char *handle_learn_start(const char *body)
-{
-    calc_result_t r = calc_get();
-    s_learn_water_start = r.usable_litres;
-    ESP_LOGI(TAG, "Learn start: %.0f L in tank", s_learn_water_start);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"ok\":true,\"water_start_litres\":%.1f}", s_learn_water_start);
-    return strdup(buf);
-}
-
-// POST /learn/stop  → returns litres consumed
-static char *handle_learn_stop(void)
-{
-    calc_result_t r = calc_get();
-    float consumed = s_learn_water_start - r.usable_litres;
-    if (consumed < 0.0f) consumed = 0.0f;
-    ESP_LOGI(TAG, "Learn stop: consumed %.1f L", consumed);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"ok\":true,\"litres\":%.1f}", consumed);
-    return strdup(buf);
-}
-
 // ──────────────────────────────────────────────────────────────
 // V1 compatibility — /sensor/Name%20With%20Spaces
 // Returns {"value":N,"state":"N"}
@@ -401,6 +385,7 @@ static char *handle_v1_sensor(const char *sensor_name_decoded, int *status)
         return make_error("unknown sensor");
     }
 
+    if (!isfinite(val)) { *status = 503; return strdup("{\"value\":null,\"state\":\"unavailable\"}"); }
     char buf[64];
     snprintf(buf, sizeof(buf), "{\"value\":%.2f,\"state\":\"%.2f\"}", val, val);
     return strdup(buf);
@@ -567,13 +552,6 @@ void api_dispatch(const char *method,
         return;
     }
 
-    if ((strcmp(path, "/alert/reset") == 0 || strcmp(path, "/alert/silence") == 0 ||
-         strcmp(path, "/api/alert_reset") == 0) && strcmp(method, "POST") == 0) {
-        calc_reset_alerts();
-        *resp_body = strdup("{\"ok\":true,\"message\":\"alerts_reset\"}");
-        return;
-    }
-
     if (strcmp(path, "/state") == 0 && strcmp(method, "GET") == 0) {
         *resp_body = handle_get_state();
         return;
@@ -674,61 +652,11 @@ void api_dispatch(const char *method,
         return;
     }
 
-    if (strcmp(path, "/learn/start") == 0 && strcmp(method, "POST") == 0) {
-        *resp_body = handle_learn_start(body);
-        return;
-    }
-
-    if (strcmp(path, "/learn/stop") == 0 && strcmp(method, "POST") == 0) {
-        *resp_body = handle_learn_stop();
-        return;
-    }
-
-    if ((strcmp(path, "/simulation/start") == 0 || strcmp(path, "/api/simulation/start") == 0) && strcmp(method, "POST") == 0) {
-        cJSON *req = cJSON_Parse(body);
-        float litres = 0.0f;
-        float rate = 4.0f;
-        if (req) {
-            cJSON *jl = cJSON_GetObjectItem(req, "litres");
-            cJSON *jr = cJSON_GetObjectItem(req, "rate");
-            if (jl && cJSON_IsNumber(jl)) litres = (float)jl->valuedouble;
-            if (jr && cJSON_IsNumber(jr)) rate = (float)jr->valuedouble;
-            cJSON_Delete(req);
-        }
-        calc_start_simulation(litres, rate);
-        *resp_body = strdup("{\"ok\":true,\"cmd\":\"simulation_start\"}");
-        return;
-    }
-
-    if ((strcmp(path, "/simulation/stop") == 0 || strcmp(path, "/api/simulation/stop") == 0) && strcmp(method, "POST") == 0) {
-        calc_stop_simulation();
-        *resp_body = strdup("{\"ok\":true,\"cmd\":\"simulation_stop\"}");
-        return;
-    }
-
     // GET /config/desired_temp
     if (strcmp(path, "/config/desired_temp") == 0 && strcmp(method, "GET") == 0) {
         char buf[64];
-        snprintf(buf, sizeof(buf), "{\"ok\":true,\"desired_temp\":%.1f}", nvs_get_desired_temp());
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"desired_temp\":%.1f}", calc_get().target_c);
         *resp_body = strdup(buf);
-        return;
-    }
-
-    // POST /config/desired_temp
-    if (strcmp(path, "/config/desired_temp") == 0 && strcmp(method, "POST") == 0) {
-        cJSON *req = cJSON_Parse(body);
-        if (!req) { *resp_status = 400; *resp_body = make_error("bad JSON"); return; }
-        cJSON *jt = cJSON_GetObjectItem(req, "temp");
-        if (jt && cJSON_IsNumber(jt)) {
-            float t = (float)jt->valuedouble;
-            if (t >= 35.0f && t <= 65.0f) {
-                nvs_set_desired_temp(t);
-                calc_run();
-                ESP_LOGI(TAG, "Config set desired_temp to %.1f °C", t);
-            }
-        }
-        cJSON_Delete(req);
-        *resp_body = strdup("{\"ok\":true}");
         return;
     }
 
