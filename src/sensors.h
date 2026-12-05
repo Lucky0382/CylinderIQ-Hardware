@@ -25,6 +25,9 @@ typedef struct {
     float mains_supply;     // degrees C
     float tundish;          // degrees C — PRV discharge pipe temperature
     bool  leak_wet;         // true = leak detected (rope conducting)
+    uint64_t sample_ms; // oldest required channel in coherent conversion
+    uint64_t tundish_sample_ms;
+    uint32_t config_revision;
     bool  valid;            // all three required role samples currently fresh
 } sensor_readings_t;
 
