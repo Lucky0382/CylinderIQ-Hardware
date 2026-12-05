@@ -20,6 +20,7 @@
 
 #include "zigbee_coord.h"
 #include "research/device_inventory.hpp"
+#include "research/device_roles.hpp"
 #include "research/metering.hpp"
 #include "esp_zigbee_cluster.h"
 #include "esp_zigbee_endpoint.h"
@@ -67,6 +68,8 @@ static const char *slot_name(switch_id_t sw)
 static SemaphoreHandle_t s_state_mutex;
 static zb_switch_t       s_sw[SWITCH_COUNT];
 static ciq::DeviceInventory s_inventory;
+static ciq::ImmersionRoles s_roles;
+static bool s_roles_storage_ok=false;
 static ciq::MeterState s_meters[32];
 static uint64_t s_last_identity[32]{};
 static uint8_t s_poll_phase[32]{};
@@ -128,6 +131,57 @@ static void nvs_clear_switch(switch_id_t sw)
     nvs_erase_key(h, NVS_PAIRED_KEY[sw]);
     nvs_commit(h);
     nvs_close(h);
+}
+
+// Research assignments are stored in a single versioned NVS blob.
+// Legacy mappings and Zigbee network datasets are never erased or migrated implicitly.
+static constexpr const char* roles_ns="ciq_research",*roles_key="zb_roles_v1";
+static void load_research_roles() {
+    nvs_handle_t h;
+    auto e=nvs_open(roles_ns,NVS_READONLY,&h);
+    if(e==ESP_ERR_NVS_NOT_FOUND){s_roles_storage_ok=true;return;}
+    if(e!=ESP_OK)return;
+    ciq::RoleBytes b{};size_t n=b.size();
+    e=nvs_get_blob(h,roles_key,b.data(),&n);nvs_close(h);
+    if(e==ESP_ERR_NVS_NOT_FOUND){s_roles_storage_ok=true;return;}
+    s_roles_storage_ok=e==ESP_OK&&ciq::decode_roles(b.data(),n,s_roles);
+}
+static bool verified_moes_locked(const ciq::Ieee& id) {
+    for(size_t i=0;i<s_inventory.count();++i) {
+        const auto& d=*s_inventory.at(i);
+        if(d.ieee==id&&d.address_known&&s_meters[i].moes())return true;
+    }
+    return false;
+}
+zb_roles_t zigbee_coord_roles_get(void) {
+    zb_roles_t r{};if(!s_state_mutex)return r;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    r.revision=s_roles.revision;r.storage_ok=s_roles_storage_ok;
+    memcpy(r.upper,s_roles.upper.data(),8);memcpy(r.lower,s_roles.lower.data(),8);
+    xSemaphoreGive(s_state_mutex);return r;
+}
+int zigbee_coord_roles_set(uint32_t expected,const uint8_t upper[8],const uint8_t lower[8]) {
+    if(!upper||!lower)return 400;
+    if(!s_state_mutex)return 503;
+    ciq::Ieee u{},l{};memcpy(u.data(),upper,8);memcpy(l.data(),lower,8);
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    int result=503;
+    if(s_roles_storage_ok) {
+        ciq::ImmersionRoles candidate{};
+        if(expected!=s_roles.revision||expected==UINT32_MAX)result=409;
+        else if(!ciq::next_roles(s_roles,expected,u,l,candidate))result=400;
+        else if((u!=s_roles.upper&&!ciq::empty_ieee(u)&&!verified_moes_locked(u))||
+                (l!=s_roles.lower&&!ciq::empty_ieee(l)&&!verified_moes_locked(l)))result=400;
+        else {
+            const auto b=ciq::encode_roles(candidate);nvs_handle_t h;
+            auto e=nvs_open(roles_ns,NVS_READWRITE,&h);
+            if(e==ESP_OK){e=nvs_set_blob(h,roles_key,b.data(),b.size());
+                if(e==ESP_OK)e=nvs_commit(h);nvs_close(h);}
+            if(e==ESP_OK){s_roles=candidate;result=200;}
+            else s_roles_storage_ok=false; // uncertain persistence: require recovery/reload
+        }
+    }
+    xSemaphoreGive(s_state_mutex);return result;
 }
 
 // ── Pair window countdown timer callback ───────────────────────
@@ -381,42 +435,14 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         break;
 
     case ESP_ZB_NWK_SIGNAL_PERMIT_JOIN_STATUS:
-        if (err_status == ESP_OK) {
-            uint8_t *p_dur = (uint8_t *)esp_zb_app_signal_get_params(p_sg_p);
-            if (!p_dur) break;
-            uint8_t dur = *p_dur;
-            xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-            if (dur > 0) {
-                if (!s_pair.open || s_pair.remaining_s == 0) {
-                    s_pair.open        = true;
-                    s_pair.remaining_s = dur;
-                    if (!s_sw[SWITCH_TOP].paired) {
-                        s_pair.target = SWITCH_TOP;
-                        ESP_LOGI(TAG, "Zigbee network (PAN 0x%04X) is OPEN for %d seconds — READY TO PAIR TOP SWITCH",
-                                 s_pan_id, dur);
-                    } else if (!s_sw[SWITCH_BOTTOM].paired) {
-                        s_pair.target = SWITCH_BOTTOM;
-                        ESP_LOGI(TAG, "Zigbee network (PAN 0x%04X) is OPEN for %d seconds — READY TO PAIR BOTTOM SWITCH",
-                                 s_pan_id, dur);
-                    } else if (!s_sw[SWITCH_SHOWER].paired) {
-                        s_pair.target = SWITCH_SHOWER;
-                        ESP_LOGI(TAG, "Zigbee network (PAN 0x%04X) is OPEN for %d seconds — READY TO PAIR SHOWER VALVE",
-                                 s_pan_id, dur);
-                    } else if (!s_sw[SWITCH_BATH].paired) {
-                        s_pair.target = SWITCH_BATH;
-                        ESP_LOGI(TAG, "Zigbee network (PAN 0x%04X) is OPEN for %d seconds — READY TO PAIR BATH VALVE",
-                                 s_pan_id, dur);
-                    } else {
-                        ESP_LOGI(TAG, "Zigbee network (PAN 0x%04X) is OPEN for %d seconds (target=%s)",
-                                 s_pan_id, dur, slot_name(s_pair.target));
-                    }
-                    if (s_pair_timer) xTimerReset(s_pair_timer, 0);
-                }
-            } else {
-                s_pair.open        = false;
-                s_pair.remaining_s = 0;
-                if (s_pair_timer) xTimerStop(s_pair_timer, 0);
-                ESP_LOGI(TAG, "Zigbee network (PAN 0x%04X) is CLOSED", s_pan_id);
+        if(err_status==ESP_OK) {
+            const auto* duration=static_cast<const uint8_t*>(esp_zb_app_signal_get_params(p_sg_p));
+            if(!duration)break;
+            xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+            s_pair.open=*duration!=0;s_pair.remaining_s=*duration;
+            if(s_pair_timer) {
+                if(s_pair.open)xTimerReset(s_pair_timer,0);
+                else xTimerStop(s_pair_timer,0);
             }
             xSemaphoreGive(s_state_mutex);
         }
@@ -572,6 +598,7 @@ void zigbee_coord_init(void)
     configASSERT(s_state_mutex);
     memset(s_sw, 0, sizeof(s_sw));
 
+    load_research_roles();
     // Restore paired switches from NVS
     for (int i = 0; i < SWITCH_COUNT; i++) {
         nvs_load_switch((switch_id_t)i);
@@ -599,44 +626,22 @@ void zigbee_coord_init(void)
     ESP_LOGI(TAG, "Zigbee coordinator task started");
 }
 
-void zigbee_coord_permit_join(switch_id_t slot, uint8_t duration_s)
-{
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    s_pair.open       = (duration_s > 0);
-    s_pair.target     = slot;
-    s_pair.remaining_s = duration_s;
-    xSemaphoreGive(s_state_mutex);
-
-    if (duration_s > 0 && s_pair_timer) {
-        xTimerReset(s_pair_timer, 0);
-    } else if (s_pair_timer) {
-        xTimerStop(s_pair_timer, 0);
-    }
-
-    esp_zb_lock_acquire(portMAX_DELAY);
-    if (duration_s > 0) {
-        esp_err_t bdb_err = esp_zb_bdb_open_network(duration_s);
-        ESP_LOGI(TAG, "Permit join open: slot=%s duration=%ds (bdb_open: %s)",
-                 slot_name(slot), duration_s, esp_err_to_name(bdb_err));
-
-        // Standard Zigbee 3.0 / Tuya Trust Center permit-joining broadcast to all routers and coordinator (0xFFFC)
-        esp_zb_zdo_permit_joining_req_param_t req_param = {};
-        req_param.dst_nwk_addr    = 0xFFFC;
-        req_param.permit_duration = duration_s;
-        req_param.tc_significance = 1; // Explicitly open Trust Center authentication policy
-        esp_zb_zdo_permit_joining_req(&req_param, NULL, NULL);
-    } else {
-        esp_err_t bdb_err = esp_zb_bdb_close_network();
-        ESP_LOGI(TAG, "Permit join closed: slot=%s (bdb_close: %s)",
-                 slot_name(slot), esp_err_to_name(bdb_err));
-
-        esp_zb_zdo_permit_joining_req_param_t req_param = {};
-        req_param.dst_nwk_addr    = 0xFFFC;
-        req_param.permit_duration = 0;
-        req_param.tc_significance = 1;
-        esp_zb_zdo_permit_joining_req(&req_param, NULL, NULL);
-    }
+int zigbee_coord_join_window(uint8_t seconds) {
+    if(seconds>180)return 400;
+    bool ready=false;zigbee_coord_get_network_info(nullptr,nullptr,&ready);
+    if(!ready||!s_pair_timer)return 503;
+    if(!esp_zb_lock_acquire(pdMS_TO_TICKS(1000)))return 503;
+    // BDB call result means local stack accepted request, not proof a device joined.
+    const auto e=seconds?esp_zb_bdb_open_network(seconds):esp_zb_bdb_close_network();
     esp_zb_lock_release();
+    if(e!=ESP_OK)return 503;
+    // Actual permit-join status is updated by the Zigbee signal callback.
+    return 200;
+}
+void zigbee_coord_permit_join(switch_id_t slot,uint8_t duration_s) {
+    (void)slot;
+    const int status=zigbee_coord_join_window(duration_s);
+    ESP_LOGI(TAG,"Discovery join-window request: %u seconds, status %d",unsigned(duration_s),status);
 }
 
 bool zigbee_coord_switch_set(switch_id_t sw, bool on)
