@@ -69,9 +69,17 @@ static const gpio_num_t CANDIDATE_PINS[] = {
     GPIO_NUM_10,
     GPIO_NUM_11,
     GPIO_NUM_12,
-    GPIO_NUM_13,
     GPIO_NUM_14,
 };
+
+// GPIO13 belongs exclusively to the research mains-flow input.
+// Never permit OneWire to claim the UART, USB or existing button pins.
+bool sensors_gpio_allowed(int pin)
+{
+    for (const auto candidate : CANDIDATE_PINS)
+        if (static_cast<int>(candidate) == pin) return true;
+    return false;
+}
 
 // Per-role live state
 static float s_role_temps[SENSOR_COUNT] = {0};
@@ -626,21 +634,6 @@ static void discover_and_map(void)
         if (all_present) {
             ESP_LOGI(TAG, "All 4 sensors verified from NVS — using stored mapping");
 
-            // Check if cylinder_inlet has the tundish ROM (287DBD52000000B0)
-            if (s_roms[SENSOR_IDX_CYLINDER_INLET][0] == 0x28 &&
-                s_roms[SENSOR_IDX_CYLINDER_INLET][1] == 0x7D &&
-                s_roms[SENSOR_IDX_CYLINDER_INLET][2] == 0xBD) {
-                ESP_LOGW(TAG, "Swapping inverted cylinder_inlet and tundish roles in NVS...");
-                uint8_t tmp_rom[8];
-                memcpy(tmp_rom, s_roms[SENSOR_IDX_CYLINDER_INLET], 8);
-                memcpy(s_roms[SENSOR_IDX_CYLINDER_INLET], s_roms[SENSOR_IDX_TUNDISH], 8);
-                memcpy(s_roms[SENSOR_IDX_TUNDISH], tmp_rom, 8);
-                nvs_set_sensor_roms(s_roms);
-                ESP_LOGI(TAG, "Updated mapping saved to NVS: cylinder_inlet=%s, tundish=%s",
-                         rom_to_str(s_roms[SENSOR_IDX_CYLINDER_INLET]),
-                         rom_to_str(s_roms[SENSOR_IDX_TUNDISH]));
-            }
-
             s_mapped = true;
             s_from_nvs = true;
             s_bus_count = SENSOR_COUNT;
@@ -721,6 +714,10 @@ void sensors_init(void)
 
     // Load stored OneWire GPIO from NVS (defaults to GPIO 7 per user hardware)
     int32_t saved_pin = nvs_get_ow_gpio();
+    if (!sensors_gpio_allowed(saved_pin)) {
+        ESP_LOGW(TAG, "Stored OneWire GPIO is reserved or unsupported; using default GPIO7");
+        saved_pin = DEFAULT_SENSORS_GPIO;
+    }
     s_sensors_gpio = (gpio_num_t)saved_pin;
     s_leak_gpio    = (s_sensors_gpio == GPIO_NUM_7) ? GPIO_NUM_6 : GPIO_NUM_7;
 
@@ -879,7 +876,7 @@ int sensors_get_gpio(void)
 
 void sensors_set_gpio(int pin)
 {
-    if (pin < 0 || pin > 48) return;
+    if (!sensors_gpio_allowed(pin)) return;
     s_sensors_gpio = (gpio_num_t)pin;
     s_leak_gpio = (s_sensors_gpio == GPIO_NUM_7) ? GPIO_NUM_6 : GPIO_NUM_7;
     configure_ow_pin(s_sensors_gpio);
