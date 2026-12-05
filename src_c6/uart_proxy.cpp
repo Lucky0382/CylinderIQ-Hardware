@@ -4,6 +4,7 @@
 
 #include "uart_proxy.h"
 #include "switch_control.h"
+#include <cmath>
 
 #include <string.h>
 #include <stdlib.h>
@@ -92,7 +93,7 @@ void uart_proxy_rx_task(void *arg)
                 line[line_pos] = '\0';
                 line_pos = 0;
 
-                cJSON *msg = cJSON_Parse(line);
+                cJSON *msg = cJSON_ParseWithOpts(line,nullptr,1);
                 if (!msg) {
                     ESP_LOGW(TAG, "JSON parse error: %.80s", line);
                     continue;
@@ -111,10 +112,16 @@ void uart_proxy_rx_task(void *arg)
                     cJSON *jpath   = cJSON_GetObjectItem(msg, "path");
                     cJSON *jbody   = cJSON_GetObjectItem(msg, "body");
 
-                    uint32_t req_id = jid ? (uint32_t)jid->valuedouble : 0;
-                    const char *method = (jmethod && cJSON_IsString(jmethod)) ? jmethod->valuestring : "GET";
-                    const char *path   = (jpath && cJSON_IsString(jpath)) ? jpath->valuestring : "/";
-                    const char *body   = (jbody && cJSON_IsString(jbody)) ? jbody->valuestring : "";
+                    if(!cJSON_IsNumber(jid)||!std::isfinite(jid->valuedouble)||
+                       jid->valuedouble<1||jid->valuedouble>UINT32_MAX||
+                       std::floor(jid->valuedouble)!=jid->valuedouble||
+                       !cJSON_IsString(jmethod)||!cJSON_IsString(jpath)||!cJSON_IsString(jbody)) {
+                        cJSON_Delete(msg);continue;
+                    }
+                    const uint32_t req_id=static_cast<uint32_t>(jid->valuedouble);
+                    const char *method=jmethod->valuestring;
+                    const char *path=jpath->valuestring;
+                    const char *body=jbody->valuestring;
 
                     ESP_LOGI(TAG, "REQ id=%lu %s %s", (unsigned long)req_id, method, path);
 
