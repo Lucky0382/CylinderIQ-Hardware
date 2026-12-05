@@ -25,6 +25,7 @@
 #include "research/commissioning.hpp"
 #include "research/ota_core.hpp"
 #include "research/ota_service.hpp"
+#include "research/diagnostics.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -81,6 +82,7 @@ extern "C" void app_main(void)
 
     // ── 1. NVS ───────────────────────────────────────────────
     nvs_store_init();
+    ciqdiag::init();
 
     // Log key config so first-boot state is visible in serial monitor
     ESP_LOGI(TAG, "tank_size=%d L  heat_type=%d  imm_kw=%.1f x%d",
