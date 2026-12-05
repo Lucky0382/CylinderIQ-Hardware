@@ -194,14 +194,9 @@ static esp_err_t handler_post_cal_cold(httpd_req_t *req)        { return dispatc
 static esp_err_t handler_post_cal_hot(httpd_req_t *req)         { return dispatch_local_s3(req, "POST", "/calibrate/hot"); }
 static esp_err_t handler_post_cal_post_draw(httpd_req_t *req)   { return dispatch_local_s3(req, "POST", "/calibrate/post_draw"); }
 static esp_err_t handler_post_energy(httpd_req_t *req)          { return dispatch_local_s3(req, "POST", "/energy"); }
-static esp_err_t handler_post_learn_start(httpd_req_t *req)     { return dispatch_local_s3(req, "POST", "/learn/start"); }
-static esp_err_t handler_post_learn_stop(httpd_req_t *req)      { return dispatch_local_s3(req, "POST", "/learn/stop"); }
 static esp_err_t handler_post_sensor_rescan(httpd_req_t *req)   { return dispatch_local_s3(req, "POST", "/sensors/rescan"); }
 static esp_err_t handler_post_sensor_swap(httpd_req_t *req)     { return dispatch_local_s3(req, "POST", "/sensors/swap"); }
 static esp_err_t handler_post_sensor_gpio(httpd_req_t *req)     { return dispatch_local_s3(req, "POST", "/sensors/gpio"); }
-static esp_err_t handler_post_alert_reset(httpd_req_t *req)      { return dispatch_local_s3(req, "POST", "/alert/reset"); }
-static esp_err_t handler_post_simulation_start(httpd_req_t *req) { return dispatch_local_s3(req, "POST", "/simulation/start"); }
-static esp_err_t handler_post_simulation_stop(httpd_req_t *req)  { return dispatch_local_s3(req, "POST", "/simulation/stop"); }
 
 // ── Switch Control (Forwarded to C6 via UART) ─────────────────
 static esp_err_t handler_get_switches(httpd_req_t *req)
@@ -213,9 +208,7 @@ static esp_err_t handler_get_switches(httpd_req_t *req)
         free(body);
         return err;
     }
-    // Safe fallback if C6 coordinator is offline / not yet booted:
-    const char *fallback = "{\"top\":{\"paired\":false,\"state\":\"off\"},\"bottom\":{\"paired\":false,\"state\":\"off\"},\"shower\":{\"paired\":false,\"state\":\"off\"},\"bath\":{\"paired\":false,\"state\":\"off\"},\"coordinator_online\":false}";
-    return send_json_response(req, 200, fallback);
+    return send_json_response(req,503,"{\"coordinator_online\":false,\"error\":\"switch state unavailable\"}");
 }
 
 static esp_err_t forward_switch_request(httpd_req_t *req, const char *method)
@@ -332,15 +325,9 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/calibrate/hot",     .method = HTTP_POST, .handler = handler_post_cal_hot,            .user_ctx = NULL },
     { .uri = "/calibrate/post_draw",.method = HTTP_POST,.handler = handler_post_cal_post_draw,      .user_ctx = NULL },
     { .uri = "/energy",            .method = HTTP_POST, .handler = handler_post_energy,             .user_ctx = NULL },
-    { .uri = "/learn/start",       .method = HTTP_POST, .handler = handler_post_learn_start,        .user_ctx = NULL },
-    { .uri = "/learn/stop",        .method = HTTP_POST, .handler = handler_post_learn_stop,         .user_ctx = NULL },
     { .uri = "/sensors/rescan",    .method = HTTP_POST, .handler = handler_post_sensor_rescan,       .user_ctx = NULL },
     { .uri = "/sensors/swap",      .method = HTTP_POST, .handler = handler_post_sensor_swap,         .user_ctx = NULL },
     { .uri = "/sensors/gpio",      .method = HTTP_POST, .handler = handler_post_sensor_gpio,         .user_ctx = NULL },
-    { .uri = "/alert/reset",       .method = HTTP_POST, .handler = handler_post_alert_reset,        .user_ctx = NULL },
-    { .uri = "/alert/silence",     .method = HTTP_POST, .handler = handler_post_alert_reset,        .user_ctx = NULL },
-    { .uri = "/simulation/start",  .method = HTTP_POST, .handler = handler_post_simulation_start,   .user_ctx = NULL },
-    { .uri = "/simulation/stop",   .method = HTTP_POST, .handler = handler_post_simulation_stop,    .user_ctx = NULL },
 };
 
 #define ROUTE_COUNT (sizeof(s_routes) / sizeof(s_routes[0]))
