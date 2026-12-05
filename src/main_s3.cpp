@@ -27,6 +27,7 @@
 #include "research/ota_service.hpp"
 #include "research/diagnostics.hpp"
 #include "research/tap_event_store.hpp"
+#include "research/clock_archive.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -121,6 +122,7 @@ extern "C" void app_main(void)
     // Start the response receiver before exposing any commissioning requests.
     const auto rx_ready=xTaskCreatePinnedToCore(uart_bridge_rx_task,"uart_rx",8192,nullptr,6,nullptr,1);
     configASSERT(rx_ready==pdPASS);
+    ciq::clock_archive_init();
     const auto commission_err=ciq::commissioning_init();
     if(commission_err!=ESP_OK)ESP_LOGE(TAG,"Commissioning disabled: %s",esp_err_to_name(commission_err));
     http_server_start();

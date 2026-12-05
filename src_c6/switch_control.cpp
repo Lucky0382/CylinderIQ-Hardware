@@ -4,6 +4,7 @@
 #include "switch_control.h"
 #include "zigbee_coord.h"
 #include "research/tapiq_runtime.hpp"
+#include "research/clock_relay.hpp"
 #include "research/ota_receiver.hpp"
 #include "research/tapota_relay.hpp"
 #include "../src/research/diagnostics.hpp"
@@ -175,6 +176,38 @@ void switch_control_dispatch(const char *method,
     *out_status = 200;
     *out_body = NULL;
 
+    if(!strcmp(method,"GET")&&!strcmp(path,"/research/clock")){
+        const auto rx=uint64_t(esp_timer_get_time()/1000);
+        if(ciqdiag::history_error!=ESP_OK){*out_status=503;return;}
+        ciq::TapDeviceSnapshot snapshot{};unsigned total=0;
+        ciq::tap_device_snapshot(0,snapshot,total);
+        const auto tx=uint64_t(esp_timer_get_time()/1000);
+        auto* o=cJSON_CreateObject();
+        if(o){
+            ciqdiag::add_u64(o,"boot",ciqdiag::history.total);ciqdiag::add_u64(o,"rx_ms",rx);ciqdiag::add_u64(o,"tx_ms",tx);
+            cJSON_AddNumberToObject(o,"inventory_count",total);
+            *out_body=cJSON_PrintUnformatted(o);cJSON_Delete(o);
+        }
+        *out_status=*out_body?200:503;return;
+    }
+    if(!strcmp(method,"GET")&&!strncmp(path,"/research/clock/tap/",20)){
+        const char* p=path+20;unsigned index=0;
+        if(!*p){*out_status=400;return;}
+        for(;*p;++p){if(*p<'0'||*p>'9'||index>3){*out_status=400;return;}index=index*10+unsigned(*p-'0');}
+        if(index>=32){*out_status=400;return;}
+        ciq::TapDeviceSnapshot snapshot{};unsigned total=0;
+        if(!ciq::tap_device_snapshot(index,snapshot,total)||!snapshot.model_verified||!snapshot.address_known){*out_status=404;return;}
+        ciq::Ieee ieee{};iqclock::Response response;
+        if(!ciq::tap_clock_exchange(index,ieee,response)){*out_status=503;return;}
+        auto* o=cJSON_CreateObject();
+        if(o){
+            // SDK byte order, same identity as persistent event frame.
+            char hex[17];ciqdiag::hex(ieee.data(),ieee.size(),hex);cJSON_AddStringToObject(o,"ieee_wire",hex);
+            ciqdiag::add_u64(o,"boot",response.boot);ciqdiag::add_u64(o,"rx_ms",response.rx_ms);ciqdiag::add_u64(o,"tx_ms",response.tx_ms);
+            *out_body=cJSON_PrintUnformatted(o);cJSON_Delete(o);
+        }
+        *out_status=*out_body?200:503;return;
+    }
     if(ciq::tapota_uart_dispatch(method,path,body,out_status,out_body))return;
     if(ciq::ota_uart_dispatch(method,path,body,out_status,out_body))return;
 

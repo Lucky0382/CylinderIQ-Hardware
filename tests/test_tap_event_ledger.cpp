@@ -24,6 +24,6 @@ int main(){
     for(uint64_t id=2;restored.count()<TapEventLedger::capacity;++id){
         auto r=start;r.event.key.id=id;assert(restored.append_committed(r));
     }
-    auto extra=start;extra.event.key.id=999;
+    auto extra=start;extra.event.key.id=UINT64_MAX;
     assert(restored.check(extra)==TapAccept::full);assert(restored.check(start)==TapAccept::duplicate);
 }

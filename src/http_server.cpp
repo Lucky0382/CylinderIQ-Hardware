@@ -18,6 +18,7 @@
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
 #include "research/tap_event_store.hpp"
+#include "research/clock_archive.hpp"
 #include "research/tap_event_ledger.hpp"
 #include "esp_timer.h"
 #include <memory>
@@ -695,7 +696,30 @@ static esp_err_t handler_tap_event_page(httpd_req_t* req){
     httpd_resp_set_hdr(req,"Cache-Control","no-store");
     auto e=send_json_response(req,body?status:503,body);free(body);return e;
 }
+static esp_err_t handler_clock_archive(httpd_req_t* req){
+    char query[128]{},boot[33]{},value[24]{};
+    uint64_t after=0,limit=16;
+    if(httpd_req_get_url_query_len(req)){
+        if(httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK)return send_json_response(req,400,"{}");
+        auto parse=[&](const char* key,uint64_t& out){
+            const auto e=httpd_query_key_value(query,key,value,sizeof(value));
+            if(e==ESP_ERR_NOT_FOUND)return true;
+            if(e!=ESP_OK||!value[0])return false;
+            uint64_t n=0;for(const char* p=value;*p;++p){if(*p<'0'||*p>'9'||n>(UINT64_MAX-unsigned(*p-'0'))/10)return false;n=n*10+unsigned(*p-'0');}
+            out=n;return true;
+        };
+        const auto e=httpd_query_key_value(query,"boot_id",boot,sizeof(boot));
+        if(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND)return send_json_response(req,400,"{}");
+        if(!parse("after",after)||!parse("limit",limit)||!limit||limit>16)return send_json_response(req,400,"{}");
+    }
+    auto* o=ciq::clock_archive_page(boot,after,unsigned(limit));if(!o)return send_json_response(req,503,"{}");
+    const int status=cJSON_IsTrue(cJSON_GetObjectItem(o,"cursor_valid"))?200:409;
+    char* body=cJSON_PrintUnformatted(o);cJSON_Delete(o);
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    const auto e=send_json_response(req,body?status:503,body);free(body);return e;
+}
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/clock/page", .method = HTTP_GET, .handler = handler_clock_archive, .user_ctx = NULL },
     { .uri = "/api/v1/research/events", .method = HTTP_GET, .handler = handler_tap_event_page, .user_ctx = NULL },
     { .uri = "/api/v1/diagnostics/s3", .method = HTTP_GET, .handler = handler_diagnostics_s3, .user_ctx = NULL },
     { .uri = "/api/v1/diagnostics/c6", .method = HTTP_GET, .handler = handler_diagnostics_c6, .user_ctx = NULL },
