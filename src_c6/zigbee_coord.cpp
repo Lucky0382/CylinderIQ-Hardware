@@ -19,6 +19,8 @@
 //   Commands: 0x00 = Off, 0x01 = On
 
 #include "zigbee_coord.h"
+#include "research/device_inventory.hpp"
+#include "esp_timer.h"
 
 #include <string.h>
 #include "esp_log.h"
@@ -60,6 +62,7 @@ static const char *slot_name(switch_id_t sw)
 // ── Runtime state (mutex-protected) ───────────────────────────
 static SemaphoreHandle_t s_state_mutex;
 static zb_switch_t       s_sw[SWITCH_COUNT];
+static ciq::DeviceInventory s_inventory;
 static zb_pair_state_t   s_pair = {false, SWITCH_TOP, 0};
 static TimerHandle_t     s_pair_timer = NULL;
 static bool              s_coord_ready = false;
@@ -98,7 +101,10 @@ static void nvs_load_switch(switch_id_t sw)
         uint8_t ep = 1;
         nvs_get_u8(h, NVS_EP_KEY[sw], &ep);
         s_sw[sw].endpoint = ep ? ep : 1;
-        s_sw[sw].paired = true;
+        ciq::Ieee id{};memcpy(id.data(),s_sw[sw].ieee,8);
+        s_sw[sw].paired = ciq::valid_ieee(id);
+        s_sw[sw].short_addr=0xffff; // resolve again on announce, not from stale NVS
+        s_sw[sw].state_known=false;
         ESP_LOGI(TAG, "Device %s loaded from NVS addr=0x%04X ep=%d",
                  slot_name(sw), s_sw[sw].short_addr, s_sw[sw].endpoint);
     }
@@ -139,116 +145,40 @@ static void pair_timer_cb(TimerHandle_t xTimer)
 
 static void handle_device_joined(uint16_t short_addr, const uint8_t *ieee)
 {
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-
-    // If device is already paired to a slot (by IEEE or short_addr), update address and avoid duplicate slot assignment
-    for (int i = 0; i < SWITCH_COUNT; i++) {
-        if (s_sw[i].paired) {
-            bool same_ieee = (ieee && memcmp(s_sw[i].ieee, ieee, 8) == 0);
-            bool same_short = (s_sw[i].short_addr == short_addr && short_addr != 0);
-            if (same_ieee || same_short) {
-                s_sw[i].short_addr = short_addr;
-                if (ieee) memcpy(s_sw[i].ieee, ieee, 8);
-                xSemaphoreGive(s_state_mutex);
-                nvs_save_switch((switch_id_t)i);
-                ESP_LOGI(TAG, "Device 0x%04X already paired as %s (updated)",
-                         short_addr, slot_name((switch_id_t)i));
-                return;
-            }
+    if(!ieee)return;
+    ciq::Ieee id{};memcpy(id.data(),ieee,8);
+    if(!ciq::valid_ieee(id)||!short_addr||short_addr>=0xfff8)return;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    const bool added=s_inventory.announce(id,short_addr,static_cast<uint64_t>(esp_timer_get_time()/1000));
+    // Rejoins refresh a known identity; reused short addresses never transfer ownership.
+    for(int i=0;i<SWITCH_COUNT;++i)if(s_sw[i].paired) {
+        if(memcmp(s_sw[i].ieee,ieee,8)==0) {
+            s_sw[i].short_addr=short_addr;s_sw[i].state_known=false;
+        } else if(s_sw[i].short_addr==short_addr) {
+            s_sw[i].short_addr=0xffff;s_sw[i].state_known=false;
         }
     }
-
-    switch_id_t slot;
-    if (s_pair.open) {
-        slot = s_pair.target;
-    } else if (!s_sw[SWITCH_TOP].paired) {
-        slot = SWITCH_TOP;
-        ESP_LOGI(TAG, "Auto-assigning joining device to unpaired TOP slot");
-    } else if (!s_sw[SWITCH_BOTTOM].paired) {
-        slot = SWITCH_BOTTOM;
-        ESP_LOGI(TAG, "Auto-assigning joining device to unpaired BOTTOM slot");
-    } else if (!s_sw[SWITCH_SHOWER].paired) {
-        slot = SWITCH_SHOWER;
-        ESP_LOGI(TAG, "Auto-assigning joining device to unpaired SHOWER slot");
-    } else if (!s_sw[SWITCH_BATH].paired) {
-        slot = SWITCH_BATH;
-        ESP_LOGI(TAG, "Auto-assigning joining device to unpaired BATH slot");
-    } else {
-        ESP_LOGW(TAG, "All slots already paired — ignoring joining device 0x%04X", short_addr);
-        xSemaphoreGive(s_state_mutex);
-        return;
-    }
-
-    s_sw[slot].short_addr = short_addr;
-    if (ieee) {
-        memcpy(s_sw[slot].ieee, ieee, 8);
-    }
-    s_sw[slot].paired   = true;
-    s_sw[slot].on       = false;
-    s_sw[slot].endpoint = 1; // Default to endpoint 1 until user_find_cb confirms
-
     xSemaphoreGive(s_state_mutex);
+    if(!added)ESP_LOGW(TAG,"Discovery inventory full");
+    // No implicit slot assignment, binding or control on joining.
+}
 
-    nvs_save_switch(slot);
-
-    if (ieee) {
-        ESP_LOGI(TAG, "Device %s paired — addr=0x%04X IEEE=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
-                 slot_name(slot),
-                 short_addr,
-                 ieee[7], ieee[6], ieee[5], ieee[4],
-                 ieee[3], ieee[2], ieee[1], ieee[0]);
-    } else {
-        ESP_LOGI(TAG, "Device %s paired — addr=0x%04X",
-                 slot_name(slot), short_addr);
+unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned limit,unsigned* total) {
+    if(!s_state_mutex||!out||!total)return 0;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    *total=static_cast<unsigned>(s_inventory.count());
+    unsigned count=0;
+    while(count<limit&&offset<*total) {
+        const auto& d=*s_inventory.at(offset++);
+        auto& dst=out[count++];
+        memcpy(dst.ieee,d.ieee.data(),8);
+        dst.short_addr=d.address;dst.address_known=d.address_known;dst.announced_ms=d.announced_ms;
     }
+    xSemaphoreGive(s_state_mutex);
+    return count;
 }
 
 // ── Device discovery & binding callbacks ───────────────────────
-
-static void bind_cb(esp_zb_zdp_status_t zdo_status, void *user_ctx)
-{
-    (void)user_ctx;
-    if (zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS) {
-        ESP_LOGI(TAG, "Device successfully bound to coordinator On/Off cluster!");
-    } else {
-        ESP_LOGW(TAG, "Device bind returned status 0x%02X", zdo_status);
-    }
-}
-
-static void user_find_cb(esp_zb_zdp_status_t zdo_status, uint16_t addr, uint8_t endpoint, void *user_ctx)
-{
-    (void)user_ctx;
-    if (zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS) {
-        ESP_LOGI(TAG, "Found On/Off endpoint %d on device 0x%04X — initiating binding", endpoint, addr);
-        esp_zb_ieee_addr_t remote_ieee = {};
-        esp_zb_ieee_address_by_short(addr, remote_ieee);
-
-        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        for (int i = 0; i < SWITCH_COUNT; i++) {
-            if (s_sw[i].paired && s_sw[i].short_addr == addr) {
-                s_sw[i].endpoint = endpoint;
-                if (remote_ieee[0] != 0 || remote_ieee[7] != 0) {
-                    memcpy(s_sw[i].ieee, remote_ieee, 8);
-                }
-                nvs_save_switch((switch_id_t)i);
-                break;
-            }
-        }
-        xSemaphoreGive(s_state_mutex);
-
-        esp_zb_zdo_bind_req_param_t bind_req = {};
-        memcpy(bind_req.src_address, remote_ieee, sizeof(esp_zb_ieee_addr_t));
-        bind_req.src_endp      = endpoint;
-        bind_req.cluster_id    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
-        bind_req.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
-        esp_zb_get_long_address(bind_req.dst_address_u.addr_long);
-        bind_req.dst_endp      = COORD_ENDPOINT;
-        bind_req.req_dst_addr  = addr;
-        esp_zb_zdo_device_bind_req(&bind_req, bind_cb, NULL);
-    } else {
-        ESP_LOGW(TAG, "Find On/Off endpoint on 0x%04X returned status 0x%02X", addr, zdo_status);
-    }
-}
 
 // ── Zigbee signal handler ──────────────────────────────────────
 // Called by the Zigbee stack for all network events.
@@ -283,19 +213,10 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
                 uint8_t cur_ch = esp_zb_get_current_channel();
                 uint16_t pan   = esp_zb_get_pan_id();
                 ESP_LOGI(TAG, "Coordinator restored from NVS (channel %d  PAN 0x%04X)", cur_ch, pan);
-                if (cur_ch != 11) {
-                    ESP_LOGW(TAG, "Restored channel %d != target Channel 11. Clearing old network to reform on Channel 11...", cur_ch);
-                    nvs_clear_switch(SWITCH_TOP);
-                    nvs_clear_switch(SWITCH_BOTTOM);
-                    esp_zb_bdb_reset_via_local_action();
-                } else {
-                    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-                    s_coord_ready = true;
-                    s_pan_id      = pan;
-                    s_channel     = cur_ch;
-                    xSemaphoreGive(s_state_mutex);
-                    ESP_LOGI(TAG, "Coordinator online and ready on Channel %d (PAN 0x%04X)", s_channel, s_pan_id);
-                }
+                xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+                s_coord_ready=true;s_pan_id=pan;s_channel=cur_ch;
+                xSemaphoreGive(s_state_mutex);
+                ESP_LOGI(TAG,"Restored network preserved on channel %u",unsigned(cur_ch));
             }
         } else {
             ESP_LOGE(TAG, "BDB initialization failed: %s", esp_err_to_name(err_status));
@@ -390,22 +311,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
                  params->ieee_addr[3], params->ieee_addr[2], params->ieee_addr[1], params->ieee_addr[0]);
         handle_device_joined(params->device_short_addr, params->ieee_addr);
 
-        // 1. Immediately bind standard endpoint 1 On/Off cluster to coordinator
-        esp_zb_zdo_bind_req_param_t bind_req = {};
-        memcpy(bind_req.src_address, params->ieee_addr, sizeof(esp_zb_ieee_addr_t));
-        bind_req.src_endp      = 1;
-        bind_req.cluster_id    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
-        bind_req.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
-        esp_zb_get_long_address(bind_req.dst_address_u.addr_long);
-        bind_req.dst_endp      = COORD_ENDPOINT;
-        bind_req.req_dst_addr  = params->device_short_addr;
-        esp_zb_zdo_device_bind_req(&bind_req, bind_cb, NULL);
-
-        // 2. Also query endpoints via Match_Desc_req in case the switch uses an endpoint other than 1
-        esp_zb_zdo_match_desc_req_param_t cmd_req = {};
-        cmd_req.dst_nwk_addr     = params->device_short_addr;
-        cmd_req.addr_of_interest = params->device_short_addr;
-        esp_zb_zdo_find_on_off_light(&cmd_req, user_find_cb, NULL);
+        // Interview and binding will follow explicit device selection.
         break;
     }
 
@@ -596,41 +502,9 @@ void zigbee_coord_permit_join(switch_id_t slot, uint8_t duration_s)
 
 bool zigbee_coord_switch_set(switch_id_t sw, bool on)
 {
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    bool paired         = s_sw[sw].paired;
-    uint16_t short_addr = s_sw[sw].short_addr;
-    uint8_t ep          = s_sw[sw].endpoint ? s_sw[sw].endpoint : 1;
-    xSemaphoreGive(s_state_mutex);
-
-    if (!paired) {
-        ESP_LOGW(TAG, "Device %s not paired — cannot send command", slot_name(sw));
-        return false;
-    }
-
-    // Build ZCL On/Off command
-    esp_zb_zcl_on_off_cmd_t cmd = {};
-    cmd.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
-    cmd.zcl_basic_cmd.dst_endpoint          = ep;
-    cmd.zcl_basic_cmd.src_endpoint          = COORD_ENDPOINT;
-    cmd.address_mode  = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-    cmd.on_off_cmd_id = on ? ESP_ZB_ZCL_CMD_ON_OFF_ON_ID
-                           : ESP_ZB_ZCL_CMD_ON_OFF_OFF_ID;
-
-    esp_zb_lock_acquire(portMAX_DELAY);
-    uint8_t tsn = esp_zb_zcl_on_off_cmd_req(&cmd);
-    esp_zb_lock_release();
-
-    if (tsn != ESP_ZB_ZCL_INVALID_TSN) {
-        // Optimistic state update
-        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        s_sw[sw].on = on;
-        xSemaphoreGive(s_state_mutex);
-        ESP_LOGI(TAG, "Device %s → %s (tsn=%u)", slot_name(sw),
-                 on ? "ON" : "OFF", tsn);
-        return true;
-    }
-
-    ESP_LOGE(TAG, "ZCL send failed: invalid TSN (0xFF)");
+    // Interim discovery-only build. Manual control restored after explicit
+    // assignment and reported-state handling; no automatic safety control.
+    (void)sw;(void)on;
     return false;
 }
 
