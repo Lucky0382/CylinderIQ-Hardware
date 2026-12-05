@@ -11,6 +11,7 @@
 #include "web_dashboard.h"
 #include "research/sensor_runtime.hpp"
 #include "research/commissioning.hpp"
+#include "research/ota_service.hpp"
 #include <cmath>
 #include "research/archive_runtime.hpp"
 #include "research/raw_archive.hpp"
@@ -615,6 +616,12 @@ static esp_err_t handler_post_wifi_connect(httpd_req_t *req)
 
 // ── Route Table ────────────────────────────────────────────────
 static const httpd_uri_t s_routes[] = {
+    // Dedicated authenticated OTA routes; no generic POST forwarding.
+    { .uri = "/api/v1/ota/status", .method = HTTP_GET, .handler = ciq::ota_status_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/upload", .method = HTTP_POST, .handler = ciq::ota_upload_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/activate", .method = HTTP_POST, .handler = ciq::ota_activate_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/confirm", .method = HTTP_POST, .handler = ciq::ota_confirm_handler, .user_ctx = NULL },
+    { .uri = "/api/v1/ota/discard", .method = HTTP_POST, .handler = ciq::ota_discard_handler, .user_ctx = NULL },
     // Web Dashboard (GET / and GET /index.html)
     { .uri = "/",                  .method = HTTP_GET,  .handler = handler_get_dashboard,           .user_ctx = NULL },
     { .uri = "/index.html",        .method = HTTP_GET,  .handler = handler_get_dashboard,           .user_ctx = NULL },
