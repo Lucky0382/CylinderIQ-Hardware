@@ -9,6 +9,7 @@
 #include "wifi_ap.h"
 #include "web_dashboard.h"
 #include "research/sensor_runtime.hpp"
+#include "research/archive_runtime.hpp"
 #include "esp_timer.h"
 #include <memory>
 #include <new>
@@ -92,6 +93,116 @@ static esp_err_t dispatch_local_s3(httpd_req_t *req,
     return err;
 }
 
+
+
+// Interim bench/LAN archive. Authenticate before deployment on a shared network.
+static void add_u64(cJSON* obj,const char* key,uint64_t value) {
+    char b[24];snprintf(b,sizeof(b),"%llu",static_cast<unsigned long long>(value));
+    cJSON_AddStringToObject(obj,key,b);
+}
+static bool parse_u64(const char* text,uint64_t& value) {
+    if(!text||!*text)return false;
+    value=0;
+    for(;*text;++text){
+        if(*text<'0'||*text>'9')return false;
+        unsigned digit=static_cast<unsigned>(*text-'0');
+        if(value>(UINT64_MAX-digit)/10)return false;
+        value=value*10+digit;
+    }
+    return true;
+}
+static cJSON* archive_metadata(const ciq::ArchiveInfo& i) {
+    cJSON* root=cJSON_CreateObject();if(!root)return nullptr;
+    cJSON_AddNumberToObject(root,"v",ciq::archive_schema);
+    cJSON_AddStringToObject(root,"boot_id",i.boot_id);
+    cJSON_AddBoolToObject(root,"available",i.available);
+    cJSON_AddNumberToObject(root,"capacity",i.capacity);
+    cJSON_AddNumberToObject(root,"allocated_bytes",i.allocated_bytes);
+    add_u64(root,"oldest",i.oldest);add_u64(root,"newest",i.newest);
+    add_u64(root,"overwritten",i.overwritten);add_u64(root,"dropped",i.dropped);
+    cJSON_AddStringToObject(root,"clock","monotonic_ms");
+    return root;
+}
+static esp_err_t send_archive_json(httpd_req_t* req,int status,cJSON* root) {
+    char* out=root?cJSON_PrintUnformatted(root):nullptr;cJSON_Delete(root);
+    if(!out)return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    auto result=send_json_response(req,status,out);free(out);return result;
+}
+static esp_err_t handler_archive_info(httpd_req_t* req) {
+    auto i=ciq::archive_info();
+    return send_archive_json(req,200,archive_metadata(i));
+}
+static esp_err_t handler_archive_page(httpd_req_t* req) {
+    char query[128]{},boot[33]{},cursor[24]{},limit_text[8]{};
+    uint64_t after=0,limit=16;
+    const auto n=httpd_req_get_url_query_len(req);
+    if(n) {
+        if(n>=sizeof(query)||httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK)
+            return send_json_response(req,400,"{\"error\":\"invalid query\"}");
+        auto get=[&](const char* k,char* dest,size_t size) {
+            return httpd_query_key_value(query,k,dest,size);
+        };
+        auto e=get("boot_id",boot,sizeof(boot));
+        if(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND)return send_json_response(req,400,"{\"error\":\"invalid boot_id\"}");
+        e=get("after",cursor,sizeof(cursor));
+        if((e==ESP_OK&&!parse_u64(cursor,after))||(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND))
+            return send_json_response(req,400,"{\"error\":\"invalid cursor\"}");
+        e=get("limit",limit_text,sizeof(limit_text));
+        if((e==ESP_OK&&!parse_u64(limit_text,limit))||(e!=ESP_OK&&e!=ESP_ERR_NOT_FOUND))
+            return send_json_response(req,400,"{\"error\":\"invalid limit\"}");
+    }
+    if(!limit||limit>ciq::archive_page_limit)
+        return send_json_response(req,400,"{\"error\":\"limit must be 1 to 32\"}");
+    std::unique_ptr<ciq::ArchiveRing::Entry[]> entries(new(std::nothrow) ciq::ArchiveRing::Entry[limit]);
+    if(!entries)return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    ciq::ArchiveInfo info;ciq::ArchiveRing::Page page;
+    const auto status=ciq::archive_read(boot,after,entries.get(),static_cast<size_t>(limit),info,page);
+    if(status==ciq::ArchiveRead::unavailable||status==ciq::ArchiveRead::busy)
+        return send_json_response(req,503,"{\"error\":\"archive unavailable or busy\"}");
+    auto* root=archive_metadata(info);
+    if(!root)return send_json_response(req,503,"{\"error\":\"allocation failed\"}");
+    if(status!=ciq::ArchiveRead::ok){
+        cJSON_AddStringToObject(root,"error",status==ciq::ArchiveRead::wrong_boot?"boot_changed":"invalid_cursor");
+        return send_archive_json(req,409,root);
+    }
+    add_u64(root,"lost",page.lost);add_u64(root,"next_cursor",page.next_cursor);
+    cJSON_AddBoolToObject(root,"more",page.next_cursor<page.newest);
+    auto* array=cJSON_AddArrayToObject(root,"records");
+    if(!array){cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");}
+    for(size_t i=0;i<page.count;++i){
+        const auto& entry=entries[i];const auto& r=entry.value;
+        auto* o=cJSON_CreateObject();
+        if(!o){cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");}
+        cJSON_AddItemToArray(array,o);
+        add_u64(o,"seq",entry.seq);add_u64(o,"mono_ms",r.mono_ms);
+        add_u64(o,"sample_ms",r.sample_ms);add_u64(o,"tundish_sample_ms",r.tundish_sample_ms);
+        add_u64(o,"flow_edge_ms",r.flow_edge_ms);add_u64(o,"flow_sequence",r.flow_sequence);
+        cJSON_AddNumberToObject(o,"sensor_revision",r.sensor_revision);
+        cJSON_AddNumberToObject(o,"reasons",r.reasons);cJSON_AddNumberToObject(o,"flags",r.flags);
+        cJSON_AddNumberToObject(o,"phase",r.phase);
+        cJSON_AddNumberToObject(o,"outlet_c",r.temperature_c[0]);
+        cJSON_AddNumberToObject(o,"inlet_c",r.temperature_c[1]);
+        cJSON_AddNumberToObject(o,"mains_c",r.temperature_c[2]);
+        cJSON_AddNumberToObject(o,"tundish_c",r.temperature_c[3]);
+        cJSON_AddNumberToObject(o,"target_c",r.target_c);
+        cJSON_AddNumberToObject(o,"capacity_l",r.capacity_l);
+        cJSON_AddNumberToObject(o,"raw_l",r.raw_l);
+        cJSON_AddNumberToObject(o,"gated_l",r.gated_l);
+        cJSON_AddNumberToObject(o,"reference_35c_l",r.reference_35c_l);
+        auto* raw=cJSON_AddArrayToObject(o,"comparison_raw_l");
+        auto* gated=cJSON_AddArrayToObject(o,"comparison_gated_l");
+        if(!raw||!gated){cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");}
+        for(size_t j=0;j<5;++j){
+            auto* a=cJSON_CreateNumber(r.comparison_raw_l[j]);
+            auto* b=cJSON_CreateNumber(r.comparison_gated_l[j]);
+            if(!a||!b){cJSON_Delete(a);cJSON_Delete(b);cJSON_Delete(root);return send_json_response(req,503,"{\"error\":\"allocation failed\"}");}
+            cJSON_AddItemToArray(raw,a);cJSON_AddItemToArray(gated,b);
+        }
+    }
+    // Never advance a tablet cursor over a partially serialized page.
+    cJSON_AddNumberToObject(root,"record_count",page.count);
+    return send_archive_json(req,200,root);
+}
 
 // Research sensor inventory (LAN HTTP only, read-only).
 // Paginated to keep JSON response and heap bounded. No mutation is exposed here.
@@ -304,6 +415,8 @@ static const httpd_uri_t s_routes[] = {
     // V1 ESPHome compatibility (wildcard)
     { .uri = "/sensor/*",          .method = HTTP_GET,  .handler = handler_sensor_v1,               .user_ctx = NULL },
 
+    { .uri = "/api/v1/archive/info", .method = HTTP_GET, .handler = handler_archive_info, .user_ctx = NULL },
+    { .uri = "/api/v1/archive/page", .method = HTTP_GET, .handler = handler_archive_page, .user_ctx = NULL },
     { .uri = "/api/v1/sensors", .method = HTTP_GET, .handler = handler_get_research_sensors, .user_ctx = NULL },
 
     // V2 GET routes
