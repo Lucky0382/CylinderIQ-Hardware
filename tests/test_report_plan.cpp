@@ -12,6 +12,6 @@ int main(){
     r=p.records[0];r.change=1;assert(!valid_report(r));
     assert(tuya_basic_read[5]==0xfffe);
     SetupProgress s;assert(s.due(0));s.submitted(0);assert(!s.due(2999));
-    for(uint64_t n=1;n<8;++n){assert(s.due(n*3000));s.submitted(n*3000);}
-    assert(s.next==8&&!s.due(100000));s=SetupProgress{};assert(s.due(100000));
+    for(uint64_t n=1;n<9;++n){assert(s.due(n*3000));s.submitted(n*3000);}
+    assert(s.next==9&&!s.due(100000));s=SetupProgress{};assert(s.due(100000));
 }
