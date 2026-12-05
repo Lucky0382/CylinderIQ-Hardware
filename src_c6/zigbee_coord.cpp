@@ -20,6 +20,10 @@
 
 #include "zigbee_coord.h"
 #include "research/device_inventory.hpp"
+#include "research/metering.hpp"
+#include "esp_zigbee_cluster.h"
+#include "esp_zigbee_endpoint.h"
+#include "zcl/esp_zigbee_zcl_command.h"
 #include "esp_timer.h"
 
 #include <string.h>
@@ -63,6 +67,9 @@ static const char *slot_name(switch_id_t sw)
 static SemaphoreHandle_t s_state_mutex;
 static zb_switch_t       s_sw[SWITCH_COUNT];
 static ciq::DeviceInventory s_inventory;
+static ciq::MeterState s_meters[32];
+static uint64_t s_last_identity[32]{};
+static uint8_t s_poll_phase[32]{};
 static zb_pair_state_t   s_pair = {false, SWITCH_TOP, 0};
 static TimerHandle_t     s_pair_timer = NULL;
 static bool              s_coord_ready = false;
@@ -150,6 +157,13 @@ static void handle_device_joined(uint16_t short_addr, const uint8_t *ieee)
     if(!ciq::valid_ieee(id)||!short_addr||short_addr>=0xfff8)return;
     xSemaphoreTake(s_state_mutex,portMAX_DELAY);
     const bool added=s_inventory.announce(id,short_addr,static_cast<uint64_t>(esp_timer_get_time()/1000));
+    if(added)for(size_t i=0;i<s_inventory.count();++i) {
+        const auto& d=*s_inventory.at(i);
+        if(d.ieee==id||!d.address_known) {
+            s_meters[i]=ciq::MeterState{};
+            s_last_identity[i]=0;s_poll_phase[i]=0;
+        }
+    }
     // Rejoins refresh a known identity; reused short addresses never transfer ownership.
     for(int i=0;i<SWITCH_COUNT;++i)if(s_sw[i].paired) {
         if(memcmp(s_sw[i].ieee,ieee,8)==0) {
@@ -179,6 +193,120 @@ unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned li
 }
 
 // ── Device discovery & binding callbacks ───────────────────────
+
+// All received attributes are tied to the IEEE identity resolved by the stack,
+// not to a legacy immersion slot or an unverified short address.
+static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8_t dst,
+                                   uint16_t cluster,const esp_zb_zcl_attribute_t& attr) {
+    if(src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT||ep!=1||dst!=COORD_ENDPOINT)return;
+    const uint16_t addr=src.u.short_addr;
+    if(!addr||addr>=0xfff8)return;
+    ciq::Ieee ieee{};
+    esp_zb_ieee_address_by_short(addr,ieee.data());
+    if(!ciq::valid_ieee(ieee))return;
+    const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    for(size_t i=0;i<s_inventory.count();++i) {
+        const auto& d=*s_inventory.at(i);
+        if(d.address_known&&d.address==addr&&d.ieee==ieee) {
+            ciq::meter_attribute(s_meters[i],cluster,attr.id,attr.data.type,
+                                 attr.data.value,attr.data.size,now);
+            break;
+        }
+    }
+    xSemaphoreGive(s_state_mutex);
+}
+static esp_err_t research_zcl_action(esp_zb_core_action_callback_id_t id,const void* message) {
+    if(!message)return ESP_ERR_INVALID_ARG;
+    if(id==ESP_ZB_CORE_REPORT_ATTR_CB_ID) {
+        const auto& m=*static_cast<const esp_zb_zcl_report_attr_message_t*>(message);
+        if(m.status==ESP_ZB_ZCL_STATUS_SUCCESS)
+            accept_meter_attribute(m.src_address,m.src_endpoint,m.dst_endpoint,m.cluster,m.attribute);
+    } else if(id==ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID) {
+        const auto& m=*static_cast<const esp_zb_zcl_cmd_read_attr_resp_message_t*>(message);
+        if(m.info.status==ESP_ZB_ZCL_STATUS_SUCCESS)
+            for(auto* v=m.variables;v;v=v->next)if(v->status==ESP_ZB_ZCL_STATUS_SUCCESS)
+                accept_meter_attribute(m.info.src_address,m.info.src_endpoint,m.info.dst_endpoint,m.info.cluster,v->attribute);
+    }
+    return ESP_OK;
+}
+bool zigbee_coord_metering(unsigned index,zb_metering_t* out,unsigned* total) {
+    if(!s_state_mutex||!out||!total)return false;
+    xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+    *total=static_cast<unsigned>(s_inventory.count());
+    if(index>=*total){xSemaphoreGive(s_state_mutex);return false;}
+    const auto& d=*s_inventory.at(index);const auto& m=s_meters[index];
+    *out=zb_metering_t{};memcpy(out->ieee,d.ieee.data(),8);
+    out->address_known=d.address_known;out->model_verified=m.moes();
+    memcpy(out->manufacturer,m.manufacturer,sizeof(out->manufacturer));
+    memcpy(out->model,m.model,sizeof(out->model));
+    out->now_ms=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    const auto now=out->now_ms;
+    const ciq::MeterValue raw[]={m.relay,m.volts,m.amps,m.watts,m.wh};
+    const ciq::Scale scales[]={{1,1},m.voltage_scale,m.current_scale,m.power_scale,m.energy_scale};
+    const double values[]={m.relay.fresh(now,20000)?double(m.relay.raw):NAN,
+        m.voltage_v(now),m.current_a(now),m.power_w(now),m.energy_kwh(now)};
+    for(size_t i=0;i<5;++i) {
+        out->fields[i]={raw[i].known,raw[i].raw,raw[i].ms,scales[i].multiplier,
+            scales[i].divisor,d.address_known&&m.moes()?values[i]:NAN};
+    }
+    xSemaphoreGive(s_state_mutex);return true;
+}
+
+// Read-only polling fallback. One request per scheduler pass; no command
+// changes relay state. Only the exact interviewed TS0001 fingerprint gets
+// electrical reads. Other devices get a bounded Basic identity query.
+static void metering_poll_task(void*) {
+    size_t next=0;
+    static uint16_t identity[]={0x0004,0x0005};
+    static uint16_t relay[]={0x0000};
+    static uint16_t electrical[]={0x0505,0x0508,0x050b};
+    static uint16_t meter[]={0x0000};
+    static uint16_t ac_scale[]={0x0600,0x0601,0x0602,0x0603,0x0604,0x0605};
+    static uint16_t energy_scale[]={0x0300,0x0301,0x0302};
+    for(;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000)+1);
+        uint16_t address=0xffff,cluster=0;ciq::Ieee ieee{};
+        uint16_t* attrs=nullptr;uint8_t count=0;
+        const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
+        xSemaphoreTake(s_state_mutex,portMAX_DELAY);
+        const size_t n=s_inventory.count();
+        if(s_coord_ready&&n)for(size_t j=0;j<n;++j) {
+            const size_t i=next++%n;const auto& d=*s_inventory.at(i);
+            if(!d.address_known)continue;
+            auto& m=s_meters[i];
+            if(!m.moes()) {
+                if(s_last_identity[i]&&now-s_last_identity[i]<60000)continue;
+                s_last_identity[i]=now;cluster=ciq::zcl_basic;attrs=identity;count=2;
+            } else {
+                switch(s_poll_phase[i]++%6) {
+                    case 0:case 3:cluster=ciq::zcl_onoff;attrs=relay;count=1;break;
+                    case 1:case 4:cluster=ciq::zcl_electrical;attrs=electrical;count=3;break;
+                    case 2:cluster=ciq::zcl_meter;attrs=meter;count=1;break;
+                    default:
+                        // Alternate scale groups every full cycle.
+                        if((s_poll_phase[i]/6)%2) {cluster=ciq::zcl_electrical;attrs=ac_scale;count=6;}
+                        else {cluster=ciq::zcl_meter;attrs=energy_scale;count=3;}
+                        break;
+                }
+            }
+            address=d.address;ieee=d.ieee;break;
+        }
+        xSemaphoreGive(s_state_mutex);
+        if(!attrs)continue;
+        if(!esp_zb_lock_acquire(pdMS_TO_TICKS(1000)))continue;
+        // Check identity again under the Zigbee lock before routing.
+        if(esp_zb_address_short_by_ieee(ieee.data())==address) {
+            esp_zb_zcl_read_attr_cmd_t req{};
+            req.zcl_basic_cmd.dst_addr_u.addr_short=address;
+            req.zcl_basic_cmd.dst_endpoint=1;req.zcl_basic_cmd.src_endpoint=COORD_ENDPOINT;
+            req.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            req.clusterID=cluster;req.attr_number=count;req.attr_field=attrs;
+            esp_zb_zcl_read_attr_cmd_req(&req);
+        }
+        esp_zb_lock_release();
+    }
+}
 
 // ── Zigbee signal handler ──────────────────────────────────────
 // Called by the Zigbee stack for all network events.
@@ -408,7 +536,16 @@ static void zigbee_task(void *arg)
     // so joining devices (MOES switch) find matching clusters and complete commissioning!
     esp_zb_on_off_switch_cfg_t switch_cfg = ESP_ZB_DEFAULT_ON_OFF_SWITCH_CONFIG();
     esp_zb_ep_list_t *ep_list = esp_zb_on_off_switch_ep_create(COORD_ENDPOINT, &switch_cfg);
+    auto* clusters=esp_zb_ep_list_get_ep(ep_list,COORD_ENDPOINT);
+    configASSERT(clusters);
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(clusters,
+        esp_zb_zcl_attr_list_create(ciq::zcl_basic),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_electrical_meas_cluster(clusters,
+        esp_zb_zcl_attr_list_create(ciq::zcl_electrical),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_metering_cluster(clusters,
+        esp_zb_zcl_attr_list_create(ciq::zcl_meter),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
     esp_zb_device_register(ep_list);
+    esp_zb_core_action_handler_register(research_zcl_action);
 
     // Fix Zigbee coordinator to Channel 11 (2405 MHz)
     // Matches HA/Zigbee2MQTT network channel — MOES/Tuya switches prioritize
@@ -457,6 +594,8 @@ void zigbee_coord_init(void)
     // 1-second periodic software timer for pairing window countdown
     s_pair_timer = xTimerCreate("pair_tmr", pdMS_TO_TICKS(1000), pdTRUE, NULL, pair_timer_cb);
 
+    if(xTaskCreate(metering_poll_task,"meter_poll",4096,nullptr,3,nullptr)!=pdPASS)
+        ESP_LOGE(TAG,"Meter polling task unavailable");
     ESP_LOGI(TAG, "Zigbee coordinator task started");
 }
 
