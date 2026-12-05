@@ -9,6 +9,7 @@
 #include "zigbee_coord.h"
 #include "nvs_flash.h"
 #include "../src/research/ota_core.hpp"
+#include "../src/research/diagnostics.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -114,6 +115,7 @@ extern "C" void app_main(void)
     esp_err_t err = nvs_flash_init();
     // Preserve network/configuration data on storage errors; no automatic erase.
     ESP_ERROR_CHECK(err);
+    ciqdiag::init();
 
     // Dedicated Zigbee NVS partition required by esp-zigbee-sdk platform datasets
     esp_err_t zb_err = nvs_flash_init_partition("zigbee");
