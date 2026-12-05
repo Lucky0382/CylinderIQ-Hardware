@@ -10,6 +10,7 @@
 #include "cJSON.h"
 #include "esp_log.h"
 #include <cmath>
+#include <cstdint>
 
 static const char *TAG = "switch_ctrl";
 
@@ -69,6 +70,47 @@ static bool parse_slot(const char *json_str, switch_id_t *out)
     return ok;
 }
 
+
+// Canonical IEEE display order is most-significant byte first.
+// Only explicit JSON null clears an assignment.
+static int role_hex(char c) {
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='a'&&c<='f')return c-'a'+10;
+    if(c>='A'&&c<='F')return c-'A'+10;
+    return -1;
+}
+static bool role_ieee(cJSON* item,uint8_t (&out)[8]) {
+    if(cJSON_IsNull(item)){memset(out,0,8);return true;}
+    if(!cJSON_IsString(item)||!item->valuestring||strlen(item->valuestring)!=16)return false;
+    bool nonzero=false,nonff=false;
+    for(unsigned i=0;i<8;++i){
+        const int a=role_hex(item->valuestring[2*i]),b=role_hex(item->valuestring[2*i+1]);
+        if(a<0||b<0)return false;
+        out[7-i]=static_cast<uint8_t>((a<<4)|b);
+        nonzero|=out[7-i]!=0;nonff|=out[7-i]!=255;
+    }
+    return nonzero&&nonff;
+}
+static cJSON* role_json(const uint8_t* id) {
+    bool empty=true;for(unsigned i=0;i<8;++i)empty&=id[i]==0;
+    if(empty)return cJSON_CreateNull();
+    char text[17];for(unsigned i=0;i<8;++i)snprintf(text+2*i,3,"%02X",unsigned(id[7-i]));
+    return cJSON_CreateString(text);
+}
+static char* roles_response() {
+    const auto roles=zigbee_coord_roles_get();
+    auto* root=cJSON_CreateObject();if(!root)return nullptr;
+    bool ok=cJSON_AddNumberToObject(root,"v",1)&&
+        cJSON_AddNumberToObject(root,"revision",roles.revision)&&
+        cJSON_AddBoolToObject(root,"storage_ok",roles.storage_ok);
+    if(ok) {
+        auto* u=role_json(roles.upper);auto* l=role_json(roles.lower);
+        if(u&&l){cJSON_AddItemToObject(root,"upper",u);cJSON_AddItemToObject(root,"lower",l);}
+        else {cJSON_Delete(u);cJSON_Delete(l);ok=false;}
+    }
+    char* out=ok?cJSON_PrintUnformatted(root):nullptr;cJSON_Delete(root);return out;
+}
+
 void switch_control_dispatch(const char *method,
                              const char *path,
                              const char *body,
@@ -77,6 +119,43 @@ void switch_control_dispatch(const char *method,
 {
     *out_status = 200;
     *out_body = NULL;
+
+    // Research mapping is independent of legacy slot control.
+    if(strcmp(path,"/research/roles")==0) {
+        if(strcmp(method,"GET")==0) {
+            *out_body=roles_response();*out_status=*out_body?200:503;return;
+        }
+        if(strcmp(method,"POST")==0) {
+            auto* root=cJSON_ParseWithOpts(body,nullptr,1);
+            uint8_t upper[8]{},lower[8]{};unsigned seen=0;
+            if(cJSON_IsObject(root))for(auto* j=root->child;j;j=j->next) {
+                const unsigned bit=!j->string?0:strcmp(j->string,"expected_revision")==0?1:
+                    strcmp(j->string,"upper")==0?2:strcmp(j->string,"lower")==0?4:0;
+                if(!bit||(seen&bit)){seen=0;break;}seen|=bit;
+            }
+            auto* revision=cJSON_GetObjectItemCaseSensitive(root,"expected_revision");
+            if(seen!=7||!cJSON_IsNumber(revision)||!std::isfinite(revision->valuedouble)||
+               revision->valuedouble<0||revision->valuedouble>UINT32_MAX||
+               std::floor(revision->valuedouble)!=revision->valuedouble||
+               !role_ieee(cJSON_GetObjectItemCaseSensitive(root,"upper"),upper)||
+               !role_ieee(cJSON_GetObjectItemCaseSensitive(root,"lower"),lower)) {
+                cJSON_Delete(root);*out_status=400;*out_body=strdup("{\"error\":\"invalid role transaction\"}");return;
+            }
+            const auto expected=static_cast<uint32_t>(revision->valuedouble);cJSON_Delete(root);
+            *out_status=zigbee_coord_roles_set(expected,upper,lower);
+            *out_body=roles_response();
+            if(!*out_body)*out_status=503;
+            return;
+        }
+    }
+    // These exact paths are reached only through the S3's internal wired bridge.
+    if(strcmp(method,"POST")==0&&(strcmp(path,"/research/join/open")==0||strcmp(path,"/research/join/close")==0)) {
+        if(body&&*body){*out_status=400;*out_body=strdup("{\"error\":\"body not accepted\"}");return;}
+        const bool open=strcmp(path,"/research/join/open")==0;
+        *out_status=zigbee_coord_join_window(open?180:0);
+        *out_body=strdup(*out_status==200?"{\"accepted\":true}":"{\"accepted\":false}");
+        return;
+    }
 
     // Discovery inventory is paginated to stay below the UART frame limit.
     if(strcmp(method,"GET")==0&&strncmp(path,"/devices/",9)==0) {
