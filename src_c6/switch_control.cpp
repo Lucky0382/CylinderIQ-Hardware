@@ -17,11 +17,20 @@ static cJSON *switch_to_json(switch_id_t sw)
     zb_switch_t st = zigbee_coord_switch_get(sw);
     cJSON *obj = cJSON_CreateObject();
     cJSON_AddBoolToObject(obj, "paired", st.paired);
-    cJSON_AddStringToObject(obj, "state", st.on ? "on" : "off");
+    if(st.state_known)cJSON_AddStringToObject(obj,"state",st.on?"on":"off");
+    else cJSON_AddNullToObject(obj,"state");
+    cJSON_AddBoolToObject(obj,"state_known",st.state_known);
+    cJSON_AddNullToObject(obj,"voltage_v");
+    cJSON_AddNullToObject(obj,"current_a");
+    cJSON_AddNullToObject(obj,"power_w");
+    cJSON_AddNullToObject(obj,"energy_kwh");
     if (st.paired) {
         char addr_str[8];
         snprintf(addr_str, sizeof(addr_str), "0x%04X", st.short_addr);
-        cJSON_AddStringToObject(obj, "addr", addr_str);
+        if(st.short_addr<0xfff8)cJSON_AddStringToObject(obj,"addr",addr_str);
+        else cJSON_AddNullToObject(obj,"addr");
+        char ieee[17];for(unsigned i=0;i<8;++i)snprintf(ieee+i*2,3,"%02X",unsigned(st.ieee[7-i]));
+        cJSON_AddStringToObject(obj,"ieee",ieee);
     }
     return obj;
 }
@@ -68,6 +77,46 @@ void switch_control_dispatch(const char *method,
     *out_status = 200;
     *out_body = NULL;
 
+    // Discovery inventory is paginated to stay below the UART frame limit.
+    if(strcmp(method,"GET")==0&&strncmp(path,"/devices/",9)==0) {
+        const char* p=path+9;unsigned offset=0;
+        if(!*p){*out_status=400;*out_body=strdup("{\"error\":\"invalid offset\"}");return;}
+        for(;*p;++p){
+            if(*p<'0'||*p>'9'||offset>32){*out_status=400;*out_body=strdup("{\"error\":\"invalid offset\"}");return;}
+            offset=offset*10+unsigned(*p-'0');
+        }
+        if(offset>32){*out_status=400;*out_body=strdup("{\"error\":\"invalid offset\"}");return;}
+        zb_discovered_t devices[4]{};
+        unsigned total=0;
+        const unsigned n=zigbee_coord_inventory(offset,devices,4,&total);
+        cJSON* root=cJSON_CreateObject();
+        if(!root){*out_status=503;return;}
+        cJSON_AddNumberToObject(root,"v",1);
+        cJSON_AddNumberToObject(root,"offset",offset);
+        cJSON_AddNumberToObject(root,"total",total);
+        cJSON_AddNumberToObject(root,"count",n);
+        if(offset+n<total)cJSON_AddNumberToObject(root,"next_offset",offset+n);
+        else cJSON_AddNullToObject(root,"next_offset");
+        cJSON* array=cJSON_AddArrayToObject(root,"devices");
+        if(!array){cJSON_Delete(root);*out_status=503;return;}
+        for(unsigned i=0;i<n;++i){
+            const auto& d=devices[i];char ieee[17],ms[24];
+            for(unsigned j=0;j<8;++j)snprintf(ieee+j*2,3,"%02X",unsigned(d.ieee[7-j]));
+            snprintf(ms,sizeof(ms),"%llu",static_cast<unsigned long long>(d.announced_ms));
+            cJSON* item=cJSON_CreateObject();
+            if(!item){cJSON_Delete(root);*out_status=503;return;}
+            cJSON_AddItemToArray(array,item);
+            if(!cJSON_AddStringToObject(item,"ieee",ieee)||
+               !cJSON_AddStringToObject(item,"announced_mono_ms",ms)||
+               !cJSON_AddBoolToObject(item,"address_known",d.address_known)||
+               !(d.address_known?cJSON_AddNumberToObject(item,"short_addr",d.short_addr):cJSON_AddNullToObject(item,"short_addr"))){
+                cJSON_Delete(root);*out_status=503;return;
+            }
+        }
+        *out_body=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+        *out_status=*out_body?200:503;return;
+    }
+
     // GET /switches
     if (strcmp(path, "/switches") == 0 && strcmp(method, "GET") == 0) {
         cJSON *root = cJSON_CreateObject();
@@ -94,6 +143,14 @@ void switch_control_dispatch(const char *method,
         *out_body = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);
         *out_status = 200;
+        return;
+    }
+
+    // C6 discovery-only stage: block obsolete mutation routes until the
+    // explicit research commissioning/control protocol is integrated.
+    if(strcmp(method,"POST")==0) {
+        *out_status=503;
+        *out_body=strdup("{\"error\":\"research discovery only\"}");
         return;
     }
 
