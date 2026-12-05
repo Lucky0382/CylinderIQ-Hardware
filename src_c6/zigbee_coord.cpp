@@ -297,7 +297,7 @@ static esp_err_t research_zcl_action(esp_zb_core_action_callback_id_t id,const v
         if(m.info.status==ESP_ZB_ZCL_STATUS_SUCCESS)
             for(auto* v=m.variables;v;v=v->next)if(v->status==ESP_ZB_ZCL_STATUS_SUCCESS)
                 accept_meter_attribute(m.info.src_address,m.info.src_endpoint,m.info.dst_endpoint,m.info.cluster,v->attribute);
-    } else if(id==ESP_ZB_CORE_CMD_CONFIG_REPORT_RESP_CB_ID) {
+    } else if(id==ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID) {
         const auto& m=*static_cast<const esp_zb_zcl_cmd_config_report_resp_message_t*>(message);
         ESP_LOGI(TAG,"Configure-report response cluster=0x%04x tsn=%u status=0x%02x",
             unsigned(m.info.cluster),unsigned(m.info.header.tsn),unsigned(m.info.status));
@@ -382,7 +382,8 @@ static void send_setup_step(uint8_t step,uint16_t address,const ciq::Ieee& ieee)
         unsigned(spec.cluster),unsigned(spec.attribute),unsigned(tsn));
 }
 static bool try_setup_step(size_t& next,uint64_t now) {
-    if(!esp_zb_lock_acquire(pdMS_TO_TICKS(100)))return false;
+    bool ready=false;zigbee_coord_get_network_info(nullptr,nullptr,&ready);
+    if(!ready||!esp_zb_lock_acquire(pdMS_TO_TICKS(100)))return false;
     uint16_t address=0xffff;ciq::Ieee ieee{};uint8_t step=255;
     xSemaphoreTake(s_state_mutex,portMAX_DELAY);
     const size_t n=s_inventory.count();
@@ -390,8 +391,9 @@ static bool try_setup_step(size_t& next,uint64_t now) {
         const size_t i=next++%n;const auto& d=*s_inventory.at(i);
         if(!d.address_known||!s_meters[i].moes()||
            (d.ieee!=s_roles.upper&&d.ieee!=s_roles.lower)||!s_setup[i].due(now))continue;
-        if(esp_zb_address_short_by_ieee(const_cast<uint8_t*>(d.ieee.data()))!=d.address)continue;
-        ieee=d.ieee;address=d.address;step=s_setup[i].next;s_setup[i].submitted(now);break;
+        auto candidate=d.ieee;
+        if(esp_zb_address_short_by_ieee(candidate.data())!=d.address)continue;
+        ieee=candidate;address=d.address;step=s_setup[i].next;s_setup[i].submitted(now);break;
     }
     xSemaphoreGive(s_state_mutex);
     if(step!=255)send_setup_step(step,address,ieee);
@@ -670,9 +672,9 @@ static void zigbee_task(void *arg)
         esp_zb_zcl_attr_list_create(ciq::zcl_meter),ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
     esp_zb_endpoint_config_t ep{};
     ep.endpoint=COORD_ENDPOINT;ep.app_profile_id=0x0104;
-    ep.app_device_id=0x0005; // HA configuration tool / gateway
+    ep.app_device_id=0x0005; // preserve HA profile; gateway endpoint type set by API
     ESP_ERROR_CHECK(esp_zb_ep_list_add_gateway_ep(ep_list,clusters,ep));
-    esp_zb_device_register(ep_list);
+    ESP_ERROR_CHECK(esp_zb_device_register(ep_list));
     esp_zb_core_action_handler_register(research_zcl_action);
 
     // Fix Zigbee coordinator to Channel 11 (2405 MHz)
