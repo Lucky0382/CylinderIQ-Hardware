@@ -36,10 +36,10 @@ struct SetupProgress {
     uint64_t last_attempt_ms=0;
     bool attempted=false;
     bool due(uint64_t now) const {
-        return next<8&&(!attempted||(now>=last_attempt_ms&&now-last_attempt_ms>=3000));
+        return next<9&&(!attempted||(now>=last_attempt_ms&&now-last_attempt_ms>=3000));
     }
     void submitted(uint64_t now) {
-        if(next<8)++next;
+        if(next<9)++next;
         attempted=true;last_attempt_ms=now;
     }
 };
