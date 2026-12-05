@@ -1,6 +1,7 @@
 #include "calibration_runtime.hpp"
 #include "calibration_session.hpp"
 #include "recovery_profile.hpp"
+#include "fusion_candidate.hpp"
 #include "tap_raw_archive.hpp"
 #include "flow_correlation_runtime.hpp"
 #include "tap_event_store.hpp"
@@ -17,7 +18,7 @@
 namespace ciq {
 namespace {
 constexpr const char* partition="iq_events",*ns="iq_cal_v2";
-struct Session {CalibrationLock lock{};CalibrationTruth truth{};RecoveryEvidence recovery{};bool measured=false,recovery_known=false;};
+struct Session {CalibrationLock lock{};CalibrationTruth truth{};RecoveryEvidence recovery{};FusionRecord fusion{};bool measured=false,recovery_known=false,fusion_known=false;};
 Session* sessions=nullptr;
 unsigned count=0;
 bool storage_ok=false;
@@ -71,6 +72,8 @@ esp_err_t load(){
             gap=true;key(k,'m',i);size_t m=0;e=nvs_get_blob(h,k,nullptr,&m);
             if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return ESP_ERR_INVALID_CRC;}
             key(k,'r',i);e=nvs_get_blob(h,k,nullptr,&m);
+            if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return ESP_ERR_INVALID_CRC;}
+            key(k,'f',i);e=nvs_get_blob(h,k,nullptr,&m);
             if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return ESP_ERR_INVALID_CRC;}continue;
         }
         auto& s=sessions[i];if(e!=ESP_OK||gap||!decode_calibration(b.data(),len,s.lock)||s.lock.trial.event_id!=i+1){nvs_close(h);return ESP_ERR_INVALID_CRC;}
@@ -83,6 +86,15 @@ esp_err_t load(){
             if(!s.measured||!training_eligible(measured_trial(s.lock,s.truth))||
                !decode_recovery(rb.data(),len,uint32_t(outlet_get(b.data()+152,4)),s.recovery)){nvs_close(h);return ESP_ERR_INVALID_CRC;}
             s.recovery_known=true;
+        }else if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return e;}
+        key(k,'f',i);FusionBytes fb{};len=fb.size();e=nvs_get_blob(h,k,fb.data(),&len);
+        if(e==ESP_OK){
+            if(s.lock.trial.use!=TrialUse::holdout||!decode_fusion(fb.data(),len,uint32_t(outlet_get(b.data()+152,4)),s.fusion)||
+               (s.fusion.training_mask>>i)!=0){nvs_close(h);return ESP_ERR_INVALID_CRC;}
+            for(unsigned j=0;j<i;++j)if((s.fusion.training_mask&(uint64_t(1)<<j))&&(!sessions[j].measured||!sessions[j].recovery_known)){
+                nvs_close(h);return ESP_ERR_INVALID_CRC;
+            }
+            s.fusion_known=true;
         }else if(e!=ESP_ERR_NVS_NOT_FOUND){nvs_close(h);return e;}
         ++count;
     }
@@ -132,6 +144,30 @@ cJSON* row(unsigned i){
         if(p){cJSON_AddNumberToObject(p,"count",summary.count);cJSON_AddBoolToObject(p,"valid",summary.valid);
             if(summary.count){cJSON_AddNumberToObject(p,"median_tau_ms",summary.median_ms);cJSON_AddNumberToObject(p,"min_tau_ms",summary.min_ms);cJSON_AddNumberToObject(p,"max_tau_ms",summary.max_ms);}}
     }else cJSON_AddNullToObject(o,"recovery");
+    if(s.fusion_known){
+        const auto& f=s.fusion;auto* x=cJSON_AddObjectToObject(o,"fusion");
+        if(x){
+            cJSON_AddNumberToObject(x,"model_version",1);cJSON_AddNumberToObject(x,"min_ml",f.min_ml);
+            cJSON_AddNumberToObject(x,"estimate_ml",f.estimate_ml);cJSON_AddNumberToObject(x,"max_ml",f.max_ml);
+            cJSON_AddNumberToObject(x,"rate_milli_lpm",f.rate_milli_lpm);cJSON_AddNumberToObject(x,"tau_ms",f.tau_ms);
+            cJSON_AddNumberToObject(x,"profile_tau_ms",f.profile_tau_ms);cJSON_AddNumberToObject(x,"sensor_revision",f.sensor_revision);
+            cJSON_AddNumberToObject(x,"ambient_mc_operator",f.ambient_mc);cJSON_AddNumberToObject(x,"initial_mc_raw",f.initial_mc);
+            cJSON_AddNumberToObject(x,"recovery_start_mc",f.recovery_start_mc);ciqdiag::add_u64(x,"training_mask",f.training_mask);
+            ciqdiag::add_u64(x,"transit_lo_ms",f.transit_lo);ciqdiag::add_u64(x,"transit_hi_ms",f.transit_hi);
+            ciqdiag::add_u64(x,"flow_start_ms",f.flow_start);ciqdiag::add_u64(x,"flow_stop_ms",f.flow_stop);
+            ciqdiag::add_u64(x,"arrival_first_seq",f.arrival_first_seq);ciqdiag::add_u64(x,"arrival_last_seq",f.arrival_last_seq);
+            ciqdiag::add_u64(x,"recovery_first_seq",f.recovery_first_seq);ciqdiag::add_u64(x,"recovery_last_seq",f.recovery_last_seq);
+            ciqdiag::add_u64(x,"model_first_seq",f.model_first_seq);ciqdiag::add_u64(x,"model_last_seq",f.model_last_seq);
+            bool usable=completed(l);auto* ids=cJSON_AddArrayToObject(x,"training_session_ids");
+            for(unsigned j=0;j<i;++j)if(f.training_mask&(uint64_t(1)<<j)){
+                if(ids)cJSON_AddItemToArray(ids,cJSON_CreateNumber(j+1));
+                if(!completed(sessions[j].lock))usable=false;
+            }
+            cJSON_AddBoolToObject(x,"eligible_for_validation",usable);
+            if(s.measured&&usable)cJSON_AddNumberToObject(x,"signed_error_ml",int64_t(f.estimate_ml)-int64_t(s.truth.total_ml));
+            else cJSON_AddNullToObject(x,"signed_error_ml");
+        }
+    }else cJSON_AddNullToObject(o,"fusion");
     return o;
 }
 cJSON* error(int& status,int code,const char* message){status=code;auto* o=cJSON_CreateObject();if(o)cJSON_AddStringToObject(o,"error",message);return o;}
@@ -244,6 +280,69 @@ cJSON* recovery_request(const cJSON* body,int& status){
     storage_error=write('r',unsigned(index-1),bytes.data(),bytes.size());
     if(storage_error!=ESP_OK){storage_ok=false;return error(status,503,"recovery commit failed");}
     s.recovery=e;s.recovery_known=true;status=200;return row(index-1);
+}
+cJSON* fusion_request(const cJSON* body,int& status){
+    if(!mutex||!sessions)return error(status,503,"calibration unavailable");
+    Guard guard;if(!storage_ok)return error(status,503,"calibration storage locked");
+    const char* keys[]={"session_id","ambient_mc"};int32_t index=0,ambient=0;
+    if(!fields(body,keys,2)||!integer(body,"session_id",index,1,int32_t(count))||
+       !integer(body,"ambient_mc",ambient,-55000,125000))return error(status,400,"invalid fusion request");
+    auto& s=sessions[index-1];const auto& l=s.lock;const auto& t=l.trial;
+    if(s.fusion_known){if(s.fusion.ambient_mc!=ambient)return error(status,409,"fusion already locked");status=200;return row(index-1);}
+    if(s.measured||t.use!=TrialUse::holdout||!t.isolated_path||!t.constant_flow||!completed(l))
+        return error(status,409,"unmeasured completed isolated constant-flow holdout required");
+    const auto info=archive_info();char boot[33],ieee[17];ciqdiag::hex(t.boot.data(),16,boot);ciqdiag::hex(l.origin.ieee.data(),8,ieee);
+    if(!info.available||std::strcmp(info.boot_id,boot))return error(status,409,"original S3 archive unavailable");
+    const auto scan=tap_thermal_scan(l.origin.ieee,l.rom,l.origin.boot,l.start_leaf_ms,l.stop_leaf_ms,t.path,double(t.threshold_mc)/1000,double(ambient)/1000);
+    if(!scan.available||!scan.complete_scan||scan.latest_leaf_ms<l.stop_leaf_ms||scan.latest_leaf_ms-l.stop_leaf_ms<thermal_cooling_window_ms||
+       scan.arrival.quality!=ThermalQuality::valid||l.arrival_leaf_ms<scan.arrival.lower_ms||l.arrival_leaf_ms>scan.arrival.upper_ms||
+       std::fabs(scan.arrival.initial_c-double(t.initial_mc)/1000)>2||scan.cooling.quality!=ThermalQuality::valid)
+        return error(status,409,"incomplete or incompatible thermal evidence");
+    const auto a=clock_align(boot,ieee,l.origin.boot,l.start_leaf_ms);
+    const auto b=clock_align(boot,ieee,l.origin.boot,l.stop_leaf_ms);
+    const auto lo=clock_align(boot,ieee,l.origin.boot,scan.arrival.lower_ms);
+    const auto hi=clock_align(boot,ieee,l.origin.boot,scan.arrival.upper_ms);
+    const auto end=clock_align(boot,ieee,l.origin.boot,l.stop_leaf_ms+thermal_cooling_window_ms);
+    if(a.quality!=AlignmentQuality::valid||b.quality!=AlignmentQuality::valid||lo.quality!=AlignmentQuality::valid||
+       hi.quality!=AlignmentQuality::valid||end.quality!=AlignmentQuality::valid||lo.min_s3_ms<=a.max_s3_ms||
+       hi.max_s3_ms<lo.min_s3_ms||hi.max_s3_ms>b.min_s3_ms)return error(status,409,"clock or threshold bounds insufficient");
+    const auto f=correlate_mains(boot,a.estimate_s3_ms,b.estimate_s3_ms,end.max_s3_ms);
+    if(f.quality!=FlowQuality::matched)return error(status,409,flow_quality(f.quality));
+    if(lo.min_s3_ms<=f.start_ms||hi.max_s3_ms>f.stop_ms)return error(status,409,"arrival outside physical flow interval");
+    const int32_t initial=int32_t(std::lround(scan.arrival.initial_c*1000)),recovery_start=int32_t(std::lround(scan.cooling.start_c*1000));
+    std::unique_ptr<OutletLedger> training(new(std::nothrow) OutletLedger);if(!training)return error(status,503,"training allocation failed");
+    RecoveryAggregate profile;uint64_t mask=0;
+    for(unsigned j=0;j<unsigned(index-1);++j){
+        const auto& q=sessions[j];const auto& u=q.lock.trial;
+        if(!q.measured||!q.recovery_known||!completed(q.lock)||!training_eligible(measured_trial(q.lock,q.truth))||
+           u.outlet_id!=t.outlet_id||u.path!=t.path||u.config_revision!=t.config_revision||u.threshold_mc!=t.threshold_mc||
+           q.lock.origin.ieee!=l.origin.ieee||q.lock.rom!=l.rom||q.recovery.sensor_revision!=f.sensor_revision||
+           std::abs(u.initial_mc-initial)>2000||std::abs(u.source_mc-t.source_mc)>3000||
+           std::abs(q.recovery.ambient_mc-ambient)>3000||std::abs(q.recovery.start_mc-recovery_start)>3000)continue;
+        // Do not use a training draw which occurred later on the same boot.
+        if(u.boot==t.boot&&u.stop_ms>=t.start_ms)continue;
+        if(training->append(measured_trial(q.lock,q.truth))){profile.add(q.recovery.tau_ms);mask|=uint64_t(1)<<j;}
+    }
+    const auto learned=profile.result();const auto tau=uint32_t(std::lround(scan.cooling.tau_s*1000));
+    if(!learned.valid||uint64_t(tau>learned.median_ms?tau-learned.median_ms:learned.median_ms-tau)*100>uint64_t(learned.median_ms)*30)
+        return error(status,409,"recovery profile insufficient or incompatible");
+    OutletObservation o;o.outlet_id=t.outlet_id;o.config_revision=t.config_revision;o.path=t.path;o.initial_mc=initial;
+    o.source_mc=t.source_mc;o.threshold_mc=t.threshold_mc;o.isolated_path=true;o.aligned=true;
+    const FusionInput input{lo.min_s3_ms-a.max_s3_ms,hi.max_s3_ms-a.min_s3_ms,f.stop_ms-f.start_ms};
+    const auto estimate=fusion_estimate(*training,o,input);
+    if(!estimate.valid)return error(status,409,"transit bounds outside measured model envelope");
+    FusionRecord r;CalibrationBytes lock;if(!encode_calibration(l,lock))return error(status,503,"invalid stored lock");
+    r.lock_crc=uint32_t(outlet_get(lock.data()+152,4));r.min_ml=estimate.min_ml;r.estimate_ml=estimate.estimate_ml;r.max_ml=estimate.max_ml;r.rate_milli_lpm=estimate.rate_milli_lpm;
+    r.tau_ms=tau;r.profile_tau_ms=learned.median_ms;r.sensor_revision=f.sensor_revision;r.ambient_mc=ambient;r.initial_mc=initial;r.recovery_start_mc=recovery_start;
+    r.training_mask=mask;r.transit_lo=input.transit_lo;r.transit_hi=input.transit_hi;r.flow_start=f.start_ms;r.flow_stop=f.stop_ms;
+    r.arrival_first_seq=scan.arrival.first_seq;r.arrival_last_seq=scan.arrival.last_seq;r.recovery_first_seq=scan.cooling.first_seq;r.recovery_last_seq=scan.cooling.last_seq;
+    r.model_first_seq=f.first_archive_seq;r.model_last_seq=f.last_archive_seq;
+    FusionBytes bytes;if(!encode_fusion(r,bytes))return error(status,409,"invalid fusion evidence");
+    if(!completed(l))return error(status,409,"event invalidated");
+    for(unsigned j=0;j<unsigned(index-1);++j)if((mask&(uint64_t(1)<<j))&&!completed(sessions[j].lock))return error(status,409,"training invalidated");
+    storage_error=write('f',unsigned(index-1),bytes.data(),bytes.size());
+    if(storage_error!=ESP_OK){storage_ok=false;return error(status,503,"fusion commit failed");}
+    s.fusion=r;s.fusion_known=true;status=200;return row(index-1);
 }
 cJSON* calibration_page(unsigned after,unsigned limit){
     if(!mutex||!limit||limit>8)return nullptr;

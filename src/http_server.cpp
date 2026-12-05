@@ -780,13 +780,15 @@ static esp_err_t handler_thermal_analysis(httpd_req_t* req){
     if(memchr(body.get(),0,n))return send_json_response(req,400,"{}");
     body[n]=0;std::unique_ptr<cJSON,decltype(&cJSON_Delete)> root(cJSON_ParseWithOpts(body.get(),nullptr,1),&cJSON_Delete);
     if(!ciq::commissioning_authorized(token))return commissioning_denied(req);
-    int status=503;auto* o=req->user_ctx?ciq::recovery_request(root.get(),status):ciq::thermal_analysis(root.get(),status);if(!o)return send_json_response(req,503,"{}");
+    int status=503;auto* o=req->user_ctx==reinterpret_cast<void*>(2)?ciq::fusion_request(root.get(),status):
+        req->user_ctx?ciq::recovery_request(root.get(),status):ciq::thermal_analysis(root.get(),status);if(!o)return send_json_response(req,503,"{}");
     char* result=cJSON_PrintUnformatted(o);cJSON_Delete(o);httpd_resp_set_hdr(req,"Cache-Control","no-store");
     auto e=send_json_response(req,result?status:503,result);free(result);return e;
 }
 static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/calibration/analyse", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/recovery", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(1) },
+    { .uri = "/api/v1/calibration/fusion", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(2) },
     { .uri = "/api/v1/calibration/lock", .method = HTTP_POST, .handler = handler_calibration_write, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/measure", .method = HTTP_POST, .handler = handler_calibration_write, .user_ctx = reinterpret_cast<void*>(1) },
     { .uri = "/api/v1/calibration/page", .method = HTTP_GET, .handler = handler_calibration_page, .user_ctx = NULL },
