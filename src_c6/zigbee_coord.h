@@ -21,6 +21,7 @@ typedef enum {
 typedef struct {
     bool     paired;
     bool     on;
+    bool     state_known;
     uint8_t  ieee[8];
     uint16_t short_addr;
     uint8_t  endpoint;
@@ -32,6 +33,13 @@ typedef struct {
     uint8_t     remaining_s;
 } zb_pair_state_t;
 
+typedef struct {
+    uint8_t ieee[8];
+    uint16_t short_addr;
+    uint64_t announced_ms;
+    bool address_known;
+} zb_discovered_t;
+unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned limit,unsigned* total);
 void            zigbee_coord_init(void);
 void            zigbee_coord_permit_join(switch_id_t slot, uint8_t duration_s);
 bool            zigbee_coord_switch_set(switch_id_t sw, bool on);
