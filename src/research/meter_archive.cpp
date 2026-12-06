@@ -1,4 +1,5 @@
 #include "meter_archive.hpp"
+#include "telemetry_spool.hpp"
 #include "../../src_c6/research/meter_archive_wire.hpp"
 #include "archive_runtime.hpp"
 #include "diagnostics.hpp"
@@ -57,6 +58,7 @@ void meter_archive_ingest(const char* hex){
     if(r.boot!=c6_boot){if(c6_boot)++boot_changes;c6_boot=r.boot;last_seq=0;}
     const auto gap=r.seq-last_seq-1;missing=gap>UINT64_MAX-missing?UINT64_MAX:missing+gap;last_seq=r.seq;
     if(!ring->append(record))++dropped;
+    else spool_offer(spool_frame(SpoolStream::meter,ring->newest(),record.received_ms,record.bytes.data(),record.bytes.size()));
     xSemaphoreGive(mutex);
 }
 cJSON* meter_interval_request(const cJSON* body,int& status){

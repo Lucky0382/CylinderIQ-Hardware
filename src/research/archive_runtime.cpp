@@ -1,4 +1,5 @@
 #include "archive_runtime.hpp"
+#include "telemetry_spool.hpp"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "esp_log.h"
@@ -65,6 +66,7 @@ void archive_observe(ArchiveRecord r) {
         dropped.fetch_add(1,std::memory_order_relaxed);return;
     }
     if(!ring->append(r))dropped.fetch_add(1,std::memory_order_relaxed);
+    else spool_offer(spool_model(ring->newest(),r));
     xSemaphoreGive(mutex);
 }
 ArchiveInfo archive_info() {

@@ -1,4 +1,5 @@
 #include "raw_archive.hpp"
+#include "telemetry_spool.hpp"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -50,7 +51,10 @@ void raw_archive_append(const RawSample* samples,size_t count) {
     if(xSemaphoreTake(raw_mutex,pdMS_TO_TICKS(10)+1)!=pdTRUE){
         raw_dropped.fetch_add(static_cast<uint32_t>(count),std::memory_order_relaxed);return;
     }
-    for(size_t i=0;i<count;++i)if(!raw_ring->append(samples[i]))raw_dropped.fetch_add(1,std::memory_order_relaxed);
+    for(size_t i=0;i<count;++i){
+        if(!raw_ring->append(samples[i]))raw_dropped.fetch_add(1,std::memory_order_relaxed);
+        else spool_offer(spool_raw(raw_ring->newest(),samples[i]));
+    }
     xSemaphoreGive(raw_mutex);
 }
 ArchiveInfo raw_archive_info() {

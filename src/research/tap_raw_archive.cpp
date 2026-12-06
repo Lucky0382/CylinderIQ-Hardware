@@ -1,4 +1,5 @@
 #include "tap_raw_archive.hpp"
+#include "telemetry_spool.hpp"
 #include "../../src_c6/research/tap_raw_wire.hpp"
 #include "archive_runtime.hpp"
 #include "diagnostics.hpp"
@@ -57,7 +58,10 @@ void tap_raw_archive_ingest(const char* hex){
     if(!parse_raw_hex(hex,r)||!encode_tap_raw(r,entry.frame)){++rejected;return;}
     if(!mutex||!ring||xSemaphoreTake(mutex,0)!=pdTRUE){++dropped;return;}
     entry.received_ms=received;
-    if(link.accept(r)&&!ring->append(entry))++dropped;
+    if(link.accept(r)){
+        if(!ring->append(entry))++dropped;
+        else spool_offer(spool_frame(SpoolStream::tap,ring->newest(),entry.received_ms,entry.frame.bytes.data(),entry.frame.size));
+    }
     xSemaphoreGive(mutex);
 }
 ThermalScan tap_thermal_scan(const Ieee& ieee,const tapiq::SampleRom& rom,uint64_t leaf_boot,

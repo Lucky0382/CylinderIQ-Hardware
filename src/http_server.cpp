@@ -23,6 +23,7 @@
 #include "research/thermal_analysis.hpp"
 #include "research/tap_raw_archive.hpp"
 #include "research/meter_archive.hpp"
+#include "research/telemetry_spool.hpp"
 #include "research/standing_loss_runtime.hpp"
 #include "research/tap_event_ledger.hpp"
 #include "esp_timer.h"
@@ -642,6 +643,7 @@ static esp_err_t handler_diagnostics_s3(httpd_req_t* req){
     auto* events=ciq::tap_event_status();if(events)cJSON_AddItemToObject(obj,"tap_events",events);
     auto* raw=ciq::tap_raw_archive_status();if(raw)cJSON_AddItemToObject(obj,"tap_raw",raw);
     auto* meter=ciq::meter_archive_status();if(meter)cJSON_AddItemToObject(obj,"meter_raw",meter);
+    auto* spool=ciq::spool_status();if(spool)cJSON_AddItemToObject(obj,"spool",spool);
     auto* health=cJSON_AddObjectToObject(obj,"sensor_health");
     if(health){
         const auto calc=calc_get();
@@ -793,7 +795,20 @@ static esp_err_t handler_thermal_analysis(httpd_req_t* req){
     char* result=cJSON_PrintUnformatted(o);cJSON_Delete(o);httpd_resp_set_hdr(req,"Cache-Control","no-store");
     auto e=send_json_response(req,result?status:503,result);free(result);return e;
 }
+static esp_err_t handler_spool_info(httpd_req_t* req){
+    return send_archive_json(req,200,ciq::spool_status());
+}
+static esp_err_t handler_spool_segment(httpd_req_t* req){
+    char q[32]{},v[8]{};uint64_t slot=0;
+    if(httpd_req_get_url_query_str(req,q,sizeof(q))!=ESP_OK||
+       httpd_query_key_value(q,"slot",v,sizeof(v))!=ESP_OK||!parse_u64(v,slot)||slot>=1536)
+        return send_json_response(req,400,"{}");
+    int status=503;auto* o=ciq::spool_segment(unsigned(slot),status);
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");return send_archive_json(req,status,o);
+}
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/spool/info", .method = HTTP_GET, .handler = handler_spool_info, .user_ctx = NULL },
+    { .uri = "/api/v1/spool/segment", .method = HTTP_GET, .handler = handler_spool_segment, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/analyse", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/recovery", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(1) },
     { .uri = "/api/v1/calibration/fusion", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(2) },

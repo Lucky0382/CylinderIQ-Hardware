@@ -1,4 +1,5 @@
 #include "clock_archive.hpp"
+#include "telemetry_spool.hpp"
 #include "clock_math.hpp"
 #include "research_ring.hpp"
 #include "archive_runtime.hpp"
@@ -56,7 +57,17 @@ bool probe(const char* path,bool leaf,unsigned& inventory){
     }
     cJSON_Delete(o);
     xSemaphoreTake(mutex,portMAX_DELAY);
-    if(valid){if(!ring->append(a)){++rejected;valid=false;}}
+    if(valid){
+        if(!ring->append(a)){++rejected;valid=false;}
+        else {
+            SpoolItem x;x.stream=SpoolStream::clock;x.seq=ring->newest();x.size=80;
+            auto* p=x.payload.data();std::memcpy(p,a.ieee_wire,16);
+            const uint64_t values[]={a.remote_boot,a.times.t0,a.times.t1,a.times.t2,a.times.t3,
+                uint64_t(a.bounds.min_offset_ms),uint64_t(a.bounds.max_offset_ms),a.bounds.residual_ms};
+            for(unsigned i=0;i<8;++i)spool_put(p+16+8*i,values[i],8);
+            spool_offer(x);
+        }
+    }
     else if(received&&status==404&&leaf)++skipped;
     else if(!received||status!=200)++failed;
     else ++rejected;
