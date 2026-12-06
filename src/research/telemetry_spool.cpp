@@ -22,7 +22,9 @@ std::atomic<bool> ready{false};
 std::atomic<uint32_t> drops{0};
 uint8_t boot[16]{},firmware[32]{};
 std::array<SectorState,sectors> states{};
-unsigned next_slot=0,valid_count=0,torn_count=0;
+unsigned next_slot=0,valid_count=0,torn_count=0,allocation_cursor=0,free_count=0;
+uint64_t reclaimed=0;
+bool initialized=false;
 uint64_t committed_records=0;
 esp_err_t last_error=ESP_ERR_INVALID_STATE;
 SegmentBuilder* builder=nullptr;
@@ -32,8 +34,11 @@ bool flush(){
     if(!builder->count())return true;
     xSemaphoreTake(mutex,portMAX_DELAY);
     const unsigned count=builder->count();
-    if(next_slot>=sectors){ready=false;drops.fetch_add(count);xSemaphoreGive(mutex);return false;}
-    const unsigned slot=next_slot++;
+    unsigned slot=sectors;
+    for(unsigned i=0;i<sectors;++i){const unsigned candidate=(allocation_cursor+i)%sectors;if(states[candidate]==SectorState::empty){slot=candidate;break;}}
+    if(slot==sectors){ready=false;drops.fetch_add(count);xSemaphoreGive(mutex);return false;}
+    allocation_cursor=(slot+1)%sectors;next_slot=std::max(next_slot,slot+1);
+    --free_count;builder->assign_slot(slot);
     const auto& image=builder->finish(drops.load());
     const size_t offset=size_t(slot)*spool_sector_size;
     // Never erase or write any sector that was not observed completely erased.
@@ -47,8 +52,8 @@ bool flush(){
     }
     if(e==ESP_OK){states[slot]=SectorState::valid;++valid_count;committed_records+=count;}
     else {states[slot]=SectorState::torn;++torn_count;drops.fetch_add(count);last_error=e;ready=false;}
-    if(next_slot>=sectors)ready=false;
-    const bool ok=e==ESP_OK&&next_slot<sectors;
+    if(!free_count)ready=false;
+    const bool ok=e==ESP_OK;
     xSemaphoreGive(mutex);return ok;
 }
 void worker(void*){
@@ -61,13 +66,14 @@ void worker(void*){
         if(received){
             if(!builder->count())started=esp_timer_get_time();
             if(!builder->append(item)){
-                if(!flush()){++drops;continue;}
-                builder->start(boot,firmware,next_slot);started=esp_timer_get_time();
+                const bool written=flush();
+                builder->start(boot,firmware,0);started=esp_timer_get_time();
+                if(!written||!ready.load()){++drops;continue;}
                 if(!builder->append(item)){++drops;continue;}
             }
         }
         if(builder->count()&&esp_timer_get_time()-started>=30000000){
-            if(flush())builder->start(boot,firmware,next_slot);
+            flush();builder->start(boot,firmware,0);
         }
     }
 }
@@ -90,13 +96,15 @@ void spool_init(const char* id){
         if(states[i]!=SectorState::empty)next_slot=i+1;
         if(states[i]==SectorState::valid){++valid_count;committed_records+=spool_get(verify->data()+62,2);}
         else if(states[i]==SectorState::torn)++torn_count;
+        else ++free_count;
         if(i%32==31)vTaskDelay(1);
     }
     last_error=ESP_OK;
-    if(next_slot>=sectors)return;
+    allocation_cursor=next_slot%sectors;
     queue=xQueueCreate(128,sizeof(SpoolItem));if(!queue){last_error=ESP_ERR_NO_MEM;return;}
-    ready=true;
-    if(xTaskCreate(worker,"iq_spool",4096,nullptr,2,nullptr)!=pdPASS){ready=false;last_error=ESP_ERR_NO_MEM;vQueueDelete(queue);queue=nullptr;}
+    ready=free_count>0;
+    if(xTaskCreate(worker,"iq_spool",4096,nullptr,2,nullptr)!=pdPASS){ready=false;last_error=ESP_ERR_NO_MEM;vQueueDelete(queue);queue=nullptr;return;}
+    initialized=true;
 }
 void spool_offer(const SpoolItem& item){
     if(!ready.load()||!queue||!spool_item_valid(item.stream,item.seq,item.size)||xQueueSend(queue,&item,0)!=pdTRUE)++drops;
@@ -112,11 +120,14 @@ cJSON* spool_status(){
         cJSON_AddNumberToObject(o,"valid_slots",valid_count);cJSON_AddNumberToObject(o,"torn_slots",torn_count);
         cJSON_AddNumberToObject(o,"remaining_append_slots",sectors-next_slot);ciqdiag::add_u64(o,"committed_records",committed_records);
         ciqdiag::add_u64(o,"boot_offer_or_write_drops",drops.load());cJSON_AddNumberToObject(o,"queued",queue?uxQueueMessagesWaiting(queue):0);
-        cJSON_AddBoolToObject(o,"reclamation_enabled",false);
+        cJSON_AddBoolToObject(o,"reclamation_enabled",true);
+        cJSON_AddBoolToObject(o,"automatic_reclamation",false);
+        cJSON_AddNumberToObject(o,"inventory_version",1);cJSON_AddNumberToObject(o,"free_slots",free_count);
+        ciqdiag::add_u64(o,"boot_reclaimed_slots",reclaimed);
     }
     xSemaphoreGive(mutex);return o;
 }
-cJSON* spool_verify_receipt(const cJSON* body,int& status){
+cJSON* spool_verify_receipt(const cJSON* body,int& status,bool reclaim){
     auto error=[&](int code,const char* msg){status=code;auto* o=cJSON_CreateObject();if(o)cJSON_AddStringToObject(o,"error",msg);return o;};
     const char* keys[]={"ledger_id","slot","boot_id","sha256","record_count"};
     if(!cJSON_IsObject(body))return error(400,"invalid receipt");
@@ -139,7 +150,7 @@ cJSON* spool_verify_receipt(const cJSON* body,int& status){
     const auto* id=ledger?cJSON_GetObjectItemCaseSensitive(ledger.get(),"ledger_id"):nullptr;
     if(!cJSON_IsString(id)||!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ledger.get(),"storage_ok"))||
        std::strcmp(id->valuestring,field("ledger_id")->valuestring))return error(409,"ledger mismatch");
-    if(!mutex||!part)return error(503,"spool unavailable");
+    if(!mutex||!part||!initialized)return error(503,"spool unavailable");
     std::unique_ptr<SpoolSector> b(new(std::nothrow) SpoolSector);if(!b)return error(503,"allocation failed");
     const unsigned slot=unsigned(sn->valueint);
     xSemaphoreTake(mutex,portMAX_DELAY);
@@ -151,12 +162,50 @@ cJSON* spool_verify_receipt(const cJSON* body,int& status){
     char sha[65],epoch[33];ciqdiag::hex(digest,32,sha);ciqdiag::hex(b->data()+8,16,epoch);
     if(std::strcmp(sha,field("sha256")->valuestring)||std::strcmp(epoch,field("boot_id")->valuestring)||
        spool_get(b->data()+62,2)!=unsigned(rn->valueint))return error(409,"sector receipt mismatch");
+    if(reclaim){
+        // Recheck exact original bytes under the same mutex as writer and erase.
+        // Interrupted erase is safe for acknowledged data; nonempty torn sector
+        // is quarantined on next boot, never automatically erased.
+        xSemaphoreTake(mutex,portMAX_DELAY);
+        const bool same=last_error==ESP_OK&&states[slot]==SectorState::valid&&read(slot,*verify)&&*verify==*b;
+        if(!same){xSemaphoreGive(mutex);return error(409,"sector changed or spool locked");}
+        const auto e=esp_partition_erase_range(part,size_t(slot)*spool_sector_size,spool_sector_size);
+        if(e!=ESP_OK||!read(slot,*verify)||inspect_sector(*verify,slot)!=SectorState::empty){
+            states[slot]=SectorState::torn;--valid_count;++torn_count;last_error=e==ESP_OK?ESP_ERR_INVALID_CRC:e;ready=false;
+            xSemaphoreGive(mutex);return error(503,"erase uncertain; sector quarantined");
+        }
+        states[slot]=SectorState::empty;--valid_count;++free_count;++reclaimed;
+        committed_records-=spool_get(b->data()+62,2);
+        ready=true;xSemaphoreGive(mutex);
+    }
     auto* o=cJSON_CreateObject();if(!o)return nullptr;
     cJSON_AddNumberToObject(o,"v",1);cJSON_AddBoolToObject(o,"verified",true);
-    cJSON_AddBoolToObject(o,"reclamation_enabled",false);cJSON_AddBoolToObject(o,"erased",false);
+    cJSON_AddBoolToObject(o,"reclamation_enabled",reclaim);cJSON_AddBoolToObject(o,"erased",reclaim);
     cJSON_AddStringToObject(o,"ledger_id",id->valuestring);cJSON_AddNumberToObject(o,"slot",slot);
     cJSON_AddStringToObject(o,"boot_id",epoch);cJSON_AddStringToObject(o,"sha256",sha);cJSON_AddNumberToObject(o,"record_count",rn->valueint);
     status=200;return o;
+}
+cJSON* spool_inventory(unsigned start,unsigned limit){
+    if(!initialized||!mutex||start>=sectors||!limit||limit>32)return nullptr;
+    auto* o=cJSON_CreateObject();if(!o)return nullptr;
+    auto* rows=cJSON_AddArrayToObject(o,"slots");if(!rows){cJSON_Delete(o);return nullptr;}
+    const auto end=std::min(sectors,start+limit);bool ok=true;
+    xSemaphoreTake(mutex,portMAX_DELAY);
+    const auto* md=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    for(unsigned slot=start;slot<end&&ok;++slot){
+        auto* row=cJSON_CreateObject();if(!row||!cJSON_AddItemToArray(rows,row)){cJSON_Delete(row);ok=false;break;}
+        cJSON_AddNumberToObject(row,"slot",slot);
+        const auto st=states[slot];
+        cJSON_AddStringToObject(row,"state",st==SectorState::valid?"valid":st==SectorState::empty?"empty":"torn");
+        if(st==SectorState::valid){
+            uint8_t digest[32];char hex[65];
+            if(!read(slot,*verify)||inspect_sector(*verify,slot)!=SectorState::valid||!md||mbedtls_md(md,verify->data(),verify->size(),digest)){ok=false;break;}
+            ciqdiag::hex(digest,32,hex);if(!cJSON_AddStringToObject(row,"sha256",hex))ok=false;
+        }
+    }
+    xSemaphoreGive(mutex);
+    if(!ok){cJSON_Delete(o);return nullptr;}
+    cJSON_AddNumberToObject(o,"v",1);cJSON_AddNumberToObject(o,"next",end);cJSON_AddBoolToObject(o,"more",end<sectors);return o;
 }
 cJSON* spool_segment(unsigned slot,int& status){
     status=503;if(!mutex||!part||slot>=sectors)return nullptr;

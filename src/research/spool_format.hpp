@@ -67,6 +67,7 @@ public:
         std::copy_n(x.payload.data(),x.size,p+12);used_+=12+x.size;++count_;return true;
     }
     unsigned count()const{return count_;}
+    void assign_slot(uint32_t slot){spool_put(data_.data()+56,slot,4);}
     const SpoolSector& finish(uint64_t queue_drops){
         auto* p=data_.data();spool_put(p+60,used_,2);spool_put(p+62,count_,2);spool_put(p+64,queue_drops,8);
         spool_put(p+spool_crc_offset,spool_crc(p,spool_crc_offset),4);spool_put(p+spool_commit_offset,spool_marker,4);
