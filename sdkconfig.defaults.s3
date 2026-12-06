@@ -11,6 +11,11 @@ CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_BOOT_INIT=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 
+# UART: IDF 5.2.1 places uart_hal_read_rxfifo in cached flash in V3R.
+# Do not register an IRAM-safe interrupt until the entire call graph is verified.
+# UART RX may pause during flash operations; preserve explicit gap accounting.
+CONFIG_UART_ISR_IN_IRAM=n
+
 # NVS
 CONFIG_NVS_ASSERT_ERROR_CHECK=n
 

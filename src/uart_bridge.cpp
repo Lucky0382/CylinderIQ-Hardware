@@ -15,6 +15,10 @@
 #include <stdio.h>
 #include "cJSON.h"
 #include "driver/uart.h"
+#include "sdkconfig.h"
+#if CONFIG_UART_ISR_IN_IRAM
+#error "S3 UART ISR must not run during cache-disabled flash operations (V3R incident)"
+#endif
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
