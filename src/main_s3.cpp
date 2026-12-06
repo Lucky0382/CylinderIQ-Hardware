@@ -9,7 +9,7 @@
 //   6. Start uart_bridge_rx_task (core 1, priority 6)
 //   7. Start uart_bridge_push_task (core 1, priority 3)
 //
-// The S3 has no WiFi — it is air-gapped and talks only via UART1.
+// S3 serves Wi-Fi HTTP and BLE for the PoE tablet; C6 may be absent during bench commissioning.
 
 #include "api_handlers.h"
 #include "ble_server.h"
@@ -35,10 +35,25 @@
 #include "research/spool_auth.hpp"
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "cJSON.h"
+#include <cstdlib>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 static const char *TAG = "main_s3";
+// Install once, before starting any JSON producer. ESP-IDF free() accepts
+// heap_caps_malloc pointers. JSON buffers are task-context data, not DMA.
+static void* research_json_alloc(size_t n){
+    return heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+}
+static void configure_json_heap(){
+    if(heap_caps_get_total_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)>0){
+        cJSON_Hooks hooks{};hooks.malloc_fn=research_json_alloc;hooks.free_fn=std::free;
+        cJSON_InitHooks(&hooks);
+        ESP_LOGI(TAG,"JSON allocations assigned to PSRAM; BLE retained");
+    }else ESP_LOGW(TAG,"No PSRAM; JSON retains default allocator");
+}
 static void memory_checkpoint(const char* stage){
     constexpr uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     ESP_LOGI(TAG,"HEAP %s internal_free=%u internal_largest=%u psram_free=%u",stage,
@@ -90,6 +105,7 @@ static void calc_task(void *arg)
 // ──────────────────────────────────────────────────────────────
 extern "C" void app_main(void)
 {
+    configure_json_heap();
     iqota::start_trial_guard();
     ESP_LOGI(TAG, "CylinderIQ Hub V2 — S3 booting");
 

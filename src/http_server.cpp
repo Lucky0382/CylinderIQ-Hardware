@@ -28,6 +28,8 @@
 #include "research/standing_loss_runtime.hpp"
 #include "research/tap_event_ledger.hpp"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "esp_app_desc.h"
 #include <memory>
 #include <new>
 #include <cstdio>
@@ -89,7 +91,10 @@ static esp_err_t send_json_response(httpd_req_t *req, int status, const char *bo
     else                    httpd_resp_set_status(req, "500 Internal Server Error");
 
     const char *to_send = body ? body : "{}";
-    return httpd_resp_send(req, to_send, strlen(to_send));
+    const auto result=httpd_resp_send(req, to_send, strlen(to_send));
+    if(result!=ESP_OK||status>=400||strncmp(req->uri,"/api/v1/sensors",15)==0||strcmp(req->uri,"/api/v1/diagnostics/s3")==0)
+        ESP_LOGI(TAG,"HTTP %s status=%d send=%s internal_free=%u",req->uri,status,esp_err_to_name(result),unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)));
+    return result;
 }
 
 // ── Local In-Memory S3 API Dispatcher ──────────────────────────
@@ -442,6 +447,8 @@ static esp_err_t handler_zigbee_join_status(httpd_req_t* req) {
 // Research sensor inventory (LAN HTTP only, read-only).
 // Paginated to keep JSON response and heap bounded. No mutation is exposed here.
 static esp_err_t handler_get_research_sensors(httpd_req_t* req) {
+    ESP_LOGI(TAG,"HTTP sensor registry request");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
     size_t offset=0;
     char query[64],value[12];
     const auto len=httpd_req_get_url_query_len(req);
@@ -590,12 +597,31 @@ static esp_err_t handler_switch_clear(httpd_req_t *req)      { return forward_sw
 static esp_err_t handler_switch_post_wildcard(httpd_req_t *req) { return forward_switch_request(req, "POST"); }
 
 // ── Web Dashboard Handlers ─────────────────────────────────────
+static esp_err_t handler_health(httpd_req_t *req){
+    // Independent of cJSON, C6 and registry locks.
+    char body[256];
+    constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    const auto* app=esp_app_get_description();
+    const int n=snprintf(body,sizeof(body),
+        "CylinderIQ Research Edition\nfirmware=%s\nuptime_ms=%llu\ninternal_free=%u\ninternal_largest=%u\ninternal_min_free=%u\npsram_free=%u\n",
+        app->version,static_cast<unsigned long long>(esp_timer_get_time()/1000),
+        unsigned(heap_caps_get_free_size(internal)),unsigned(heap_caps_get_largest_free_block(internal)),
+        unsigned(heap_caps_get_minimum_free_size(internal)),unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+    httpd_resp_set_type(req,"text/plain");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    if(n<0||static_cast<size_t>(n)>=sizeof(body))return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"health formatting failed");
+    const auto e=httpd_resp_send(req,body,n);
+    ESP_LOGI(TAG,"HTTP /health send=%s internal_free=%u",esp_err_to_name(e),unsigned(heap_caps_get_free_size(internal)));
+    return e;
+}
 static esp_err_t handler_get_dashboard(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html");
-    add_cors_headers(req);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
     const char *html = get_dashboard_html();
-    return httpd_resp_send(req, html, strlen(html));
+    const auto e=httpd_resp_send(req, html, strlen(html));
+    ESP_LOGI(TAG,"HTTP dashboard send=%s",esp_err_to_name(e));
+    return e;
 }
 
 static esp_err_t handler_post_wifi_connect(httpd_req_t *req)
@@ -637,6 +663,7 @@ static void diagnostic_archive(cJSON* parent,const char* key,const ciq::ArchiveI
     ciqdiag::add_u64(obj,"overwritten",a.overwritten);ciqdiag::add_u64(obj,"dropped",a.dropped);
 }
 static esp_err_t handler_diagnostics_s3(httpd_req_t* req){
+    ESP_LOGI(TAG,"HTTP S3 diagnostics request");
     auto* obj=ciqdiag::snapshot("ciq-s3",true);
     if(!obj)return send_json_response(req,503,"{}");
     diagnostic_archive(obj,"archive",ciq::archive_info());
@@ -822,6 +849,7 @@ static esp_err_t handler_spool_auth_status(httpd_req_t* req){
     httpd_resp_set_hdr(req,"Cache-Control","no-store");return send_archive_json(req,200,ciq::spool_auth_status());
 }
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/health", .method = HTTP_GET, .handler = handler_health, .user_ctx = NULL },
     { .uri = "/api/v1/spool/auth", .method = HTTP_GET, .handler = handler_spool_auth_status, .user_ctx = NULL },
     { .uri = "/api/v1/spool/auth", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(9) },
     { .uri = "/api/v1/spool/auto-reclaim", .method = HTTP_POST, .handler = ciq::spool_auto_handler, .user_ctx = NULL },
@@ -933,6 +961,7 @@ esp_err_t http_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port      = 80;
     config.max_open_sockets = 7;
+    config.lru_purge_enable = true; // idle browser connections must not exhaust all sockets
     config.max_uri_handlers = ROUTE_COUNT + 4;
     config.uri_match_fn     = httpd_uri_match_wildcard;
     config.stack_size       = 8192;

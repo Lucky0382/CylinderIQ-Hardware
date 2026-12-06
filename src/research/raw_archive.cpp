@@ -28,7 +28,7 @@ bool raw_archive_init() {
     if(!raw_meta.boot_id[0])return false;
     raw_mutex=xSemaphoreCreateMutex();if(!raw_mutex)return false;
     constexpr uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
-    constexpr size_t max_bytes=2*1024*1024,min_bytes=64*1024;
+    constexpr size_t max_bytes=1536*1024,min_bytes=64*1024; // reserve PSRAM for HTTP/BLE JSON
     const auto free=heap_caps_get_free_size(caps),largest=heap_caps_get_largest_free_block(caps);
     size_t budget=std::min(max_bytes,std::min(free/2,largest/2));
     while(budget>=min_bytes) {

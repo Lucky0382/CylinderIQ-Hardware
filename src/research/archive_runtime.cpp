@@ -34,7 +34,7 @@ bool archive_init() {
     for(size_t i=0;i<sizeof(random);++i)
         snprintf(meta.boot_id+i*2,3,"%02x",static_cast<unsigned>(random[i]));
     constexpr uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
-    constexpr size_t max_bytes=4*1024*1024;
+    constexpr size_t max_bytes=2560*1024; // reserve PSRAM for HTTP/BLE JSON
     constexpr size_t min_bytes=64*1024;
     const size_t free=heap_caps_get_free_size(caps);
     const size_t largest=heap_caps_get_largest_free_block(caps);
