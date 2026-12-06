@@ -32,6 +32,7 @@
 #include "research/tap_raw_archive.hpp"
 #include "research/meter_archive.hpp"
 #include "research/telemetry_spool.hpp"
+#include "research/spool_auth.hpp"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -127,6 +128,7 @@ extern "C" void app_main(void)
     ciq::tap_raw_archive_init();
     ciq::meter_archive_init();
     ciq::spool_init(ciq::archive_info().boot_id);
+    ciq::spool_auth_init();
     // Start the response receiver before exposing any commissioning requests.
     const auto rx_ready=xTaskCreatePinnedToCore(uart_bridge_rx_task,"uart_rx",8192,nullptr,6,nullptr,1);
     configASSERT(rx_ready==pdPASS);

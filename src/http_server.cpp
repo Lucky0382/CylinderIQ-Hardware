@@ -24,6 +24,7 @@
 #include "research/tap_raw_archive.hpp"
 #include "research/meter_archive.hpp"
 #include "research/telemetry_spool.hpp"
+#include "research/spool_auth.hpp"
 #include "research/standing_loss_runtime.hpp"
 #include "research/tap_event_ledger.hpp"
 #include "esp_timer.h"
@@ -786,7 +787,8 @@ static esp_err_t handler_thermal_analysis(httpd_req_t* req){
     if(memchr(body.get(),0,n))return send_json_response(req,400,"{}");
     body[n]=0;std::unique_ptr<cJSON,decltype(&cJSON_Delete)> root(cJSON_ParseWithOpts(body.get(),nullptr,1),&cJSON_Delete);
     if(!ciq::commissioning_authorized(token))return commissioning_denied(req);
-    int status=503;auto* o=req->user_ctx==reinterpret_cast<void*>(8)?ciq::spool_verify_receipt(root.get(),status,true):
+    int status=503;auto* o=req->user_ctx==reinterpret_cast<void*>(9)?ciq::spool_auth_configure(root.get(),status):
+        req->user_ctx==reinterpret_cast<void*>(8)?ciq::spool_verify_receipt(root.get(),status,true):
         req->user_ctx==reinterpret_cast<void*>(7)?ciq::spool_verify_receipt(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(6)?ciq::budget_request(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(5)?ciq::standing_loss_request(root.get(),status):
@@ -816,7 +818,13 @@ static esp_err_t handler_spool_inventory(httpd_req_t* req){
         return send_json_response(req,400,"{}");
     return send_archive_json(req,200,ciq::spool_inventory(unsigned(start),unsigned(limit)));
 }
+static esp_err_t handler_spool_auth_status(httpd_req_t* req){
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");return send_archive_json(req,200,ciq::spool_auth_status());
+}
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/spool/auth", .method = HTTP_GET, .handler = handler_spool_auth_status, .user_ctx = NULL },
+    { .uri = "/api/v1/spool/auth", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(9) },
+    { .uri = "/api/v1/spool/auto-reclaim", .method = HTTP_POST, .handler = ciq::spool_auto_handler, .user_ctx = NULL },
     { .uri = "/api/v1/spool/inventory", .method = HTTP_GET, .handler = handler_spool_inventory, .user_ctx = NULL },
     { .uri = "/api/v1/spool/reclaim", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(8) },
     { .uri = "/api/v1/spool/verify", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(7) },

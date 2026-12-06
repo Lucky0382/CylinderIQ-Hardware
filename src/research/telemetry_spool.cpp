@@ -1,4 +1,5 @@
 #include "telemetry_spool.hpp"
+#include "spool_auth.hpp"
 #include "diagnostics.hpp"
 #include "tap_event_store.hpp"
 #include "mbedtls/md.h"
@@ -121,7 +122,7 @@ cJSON* spool_status(){
         cJSON_AddNumberToObject(o,"remaining_append_slots",sectors-next_slot);ciqdiag::add_u64(o,"committed_records",committed_records);
         ciqdiag::add_u64(o,"boot_offer_or_write_drops",drops.load());cJSON_AddNumberToObject(o,"queued",queue?uxQueueMessagesWaiting(queue):0);
         cJSON_AddBoolToObject(o,"reclamation_enabled",true);
-        cJSON_AddBoolToObject(o,"automatic_reclamation",false);
+        cJSON_AddBoolToObject(o,"automatic_reclamation",spool_auto_enabled());
         cJSON_AddNumberToObject(o,"inventory_version",1);cJSON_AddNumberToObject(o,"free_slots",free_count);
         ciqdiag::add_u64(o,"boot_reclaimed_slots",reclaimed);
     }
