@@ -4,7 +4,7 @@ The installed S3/C6 wiring and enclosure must not be repeatedly removed. The nex
 
 ## Partition layouts
 All offsets and sizes hexadecimal. Existing data partitions have identical name, type, subtype, offset and size.
-- CIQ S3 16 MiB: NVS 0x9000/0x6000; PHY 0xf000/0x1000; ota_0 0x10000/0x7e0000; ota_1 0x7f0000/0x7e0000; otadata 0xfd0000/0x2000.
+- CIQ S3 16 MiB (current research layout): NVS 0x9000/0x6000; PHY 0xf000/0x1000; ota_0 0x10000/0x400000; ota_1 0x410000/0x400000; iq_events 0x810000/0x100000; iq_spool 0x910000/0x600000; otadata 0xfd0000/0x2000.
 - CIQ C6 4 MiB: NVS and PHY as above; ota_0 0x10000/0x160000; Zigbee NVS 0x210000/0x80000 unchanged; otadata 0x290000/0x2000; ota_1 0x2a0000/0x160000.
 - TapIQ C6 4 MiB: NVS/PHY as above; ota_0 0x10000/0x180000; ota_1 0x190000/0x180000; zb_storage 0x310000/0x10000; zb_fct 0x320000/0x1000; otadata 0x321000/0x2000.
 

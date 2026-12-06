@@ -39,6 +39,12 @@
 #include "freertos/task.h"
 
 static const char *TAG = "main_s3";
+static void memory_checkpoint(const char* stage){
+    constexpr uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    ESP_LOGI(TAG,"HEAP %s internal_free=%u internal_largest=%u psram_free=%u",stage,
+        unsigned(heap_caps_get_free_size(caps)),unsigned(heap_caps_get_largest_free_block(caps)),
+        unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+}
 
 // ──────────────────────────────────────────────────────────────
 // BLE push task — sends sensor JSON to connected BLE client every 5s.
@@ -111,6 +117,7 @@ extern "C" void app_main(void)
 
     // ── 4. WiFi SoftAP ───────────────────────────────────────
     wifi_ap_init();
+    memory_checkpoint("wifi");
     const auto ota_err=ciq::ota_service_init();
     if(ota_err!=ESP_OK)ESP_LOGE(TAG,"OTA disabled: %s",esp_err_to_name(ota_err));
 
@@ -120,51 +127,66 @@ extern "C" void app_main(void)
     // ── 6. BLE server ────────────────────────────────────────
     // NimBLE host task is started internally by ble_server_init().
     ble_server_init();
+    memory_checkpoint("ble");
 
     ciq::tap_event_init(); // allocate persistent event index before raw archives
+    memory_checkpoint("event");
     ciq::calibration_init();
+    memory_checkpoint("calibration");
     ciq::archive_init(); // PSRAM allocation after WiFi/BLE initialization
+    memory_checkpoint("model");
     ciq::raw_archive_init();
+    memory_checkpoint("raw");
     ciq::tap_raw_archive_init();
+    memory_checkpoint("tap_raw");
     ciq::meter_archive_init();
+    memory_checkpoint("meter");
     ciq::spool_init(ciq::archive_info().boot_id);
+    memory_checkpoint("spool");
     ciq::spool_auth_init();
     // Start the response receiver before exposing any commissioning requests.
     const auto rx_ready=xTaskCreatePinnedToCore(uart_bridge_rx_task,"uart_rx",8192,nullptr,6,nullptr,1);
-    configASSERT(rx_ready==pdPASS);
+    if(rx_ready!=pdPASS){ESP_LOGE(TAG,"UART RX task allocation failed; startup incomplete");memory_checkpoint("uart_rx_failed");return;}
+    memory_checkpoint("uart_rx");
     ciq::clock_archive_init();
+    memory_checkpoint("clock");
     const auto commission_err=ciq::commissioning_init();
     if(commission_err!=ESP_OK)ESP_LOGE(TAG,"Commissioning disabled: %s",esp_err_to_name(commission_err));
-    http_server_start();
+    memory_checkpoint("before_http");
+    if(http_server_start()!=ESP_OK){ESP_LOGE(TAG,"Startup incomplete: HTTP unavailable");memory_checkpoint("http_failed");return;}
+    memory_checkpoint("http");
 
     // ── 7. Hardware Commissioning Buttons ─────────────────────
     // Legacy pairing/toggle buttons not started in monitoring-only research build.
 
     // ── 5-9. FreeRTOS tasks ──────────────────────────────────
     // sensor_task: one-wire is slow (750 ms/cycle), pin to core 0
-    xTaskCreatePinnedToCore(
+    const auto sensors_started=xTaskCreatePinnedToCore(
         sensors_task, "sensors",
         12288, NULL, 5,
         NULL, 0);
 
     // calc_task: lightweight math, core 0 alongside sensor_task
-    xTaskCreatePinnedToCore(
+    const auto calc_started=xTaskCreatePinnedToCore(
         calc_task, "calc",
         4096, NULL, 4,
         NULL, 0);
 
     // uart_bridge_push_task: low priority periodic push to C6
-    xTaskCreatePinnedToCore(
+    const auto uart_push_started=xTaskCreatePinnedToCore(
         uart_bridge_push_task, "uart_push",
         4096, NULL, 3,
         NULL, 1);
 
     // ble_push_task: lowest priority — pushes /sensors JSON over BLE every 5s
-    xTaskCreatePinnedToCore(
+    const auto ble_push_started=xTaskCreatePinnedToCore(
         ble_push_task, "ble_push",
         4096, NULL, 2,
         NULL, 1);
 
-    ESP_LOGI(TAG, "All tasks started — S3 running");
+    memory_checkpoint("tasks");
+    if(sensors_started!=pdPASS||calc_started!=pdPASS||uart_push_started!=pdPASS||ble_push_started!=pdPASS){
+        ESP_LOGE(TAG,"Startup incomplete: task allocation sensors=%d calc=%d uart_push=%d ble_push=%d",int(sensors_started),int(calc_started),int(uart_push_started),int(ble_push_started));
+    }else ESP_LOGI(TAG, "All tasks started — S3 running");
     // app_main returns; scheduler takes over
 }

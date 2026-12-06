@@ -19,6 +19,9 @@ constexpr unsigned sectors=1536;
 const esp_partition_t* part=nullptr;
 SemaphoreHandle_t mutex=nullptr;
 QueueHandle_t queue=nullptr;
+StaticQueue_t queue_control{};
+uint8_t* queue_storage=nullptr;
+constexpr unsigned queue_depth=128;
 std::atomic<bool> ready{false};
 std::atomic<uint32_t> drops{0};
 uint8_t boot[16]{},firmware[32]{};
@@ -102,10 +105,16 @@ void spool_init(const char* id){
     }
     last_error=ESP_OK;
     allocation_cursor=next_slot%sectors;
-    queue=xQueueCreate(128,sizeof(SpoolItem));if(!queue){last_error=ESP_ERR_NO_MEM;return;}
+    // Task-only queue; no ISR or cache-disabled code accesses its payload.
+    // Keep control block and worker stack internal, payload slots in PSRAM.
+    queue_storage=static_cast<uint8_t*>(heap_caps_malloc(queue_depth*sizeof(SpoolItem),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    if(!queue_storage){last_error=ESP_ERR_NO_MEM;return;}
+    queue=xQueueCreateStatic(queue_depth,sizeof(SpoolItem),queue_storage,&queue_control);
+    if(!queue){heap_caps_free(queue_storage);queue_storage=nullptr;last_error=ESP_ERR_NO_MEM;return;}
     ready=free_count>0;
-    if(xTaskCreate(worker,"iq_spool",4096,nullptr,2,nullptr)!=pdPASS){ready=false;last_error=ESP_ERR_NO_MEM;vQueueDelete(queue);queue=nullptr;return;}
+    if(xTaskCreate(worker,"iq_spool",4096,nullptr,2,nullptr)!=pdPASS){ready=false;last_error=ESP_ERR_NO_MEM;vQueueDelete(queue);queue=nullptr;heap_caps_free(queue_storage);queue_storage=nullptr;return;}
     initialized=true;
+    ESP_LOGI("iq_spool","Queue payload %u bytes in PSRAM, %u slots",unsigned(queue_depth*sizeof(SpoolItem)),queue_depth);
 }
 void spool_offer(const SpoolItem& item){
     if(!ready.load()||!queue||!spool_item_valid(item.stream,item.seq,item.size)||xQueueSend(queue,&item,0)!=pdTRUE)++drops;

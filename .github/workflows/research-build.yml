@@ -53,3 +53,12 @@ jobs:
           path: dist/${{ matrix.target }}/
           if-no-files-found: error
           retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ciq-${{ matrix.target }}-symbols-${{ github.sha }}
+          path: |
+            .pio/build/${{ matrix.target }}/firmware.elf
+            .pio/build/${{ matrix.target }}/firmware.map
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30

@@ -1,4 +1,5 @@
 #pragma once
+#include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,7 +17,7 @@ extern "C" {
 // Call http_server_start() once after wifi_ap_init().
 // ──────────────────────────────────────────────────────────────
 
-void http_server_start(void);
+esp_err_t http_server_start(void);
 
 #ifdef __cplusplus
 }

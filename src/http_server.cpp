@@ -928,7 +928,7 @@ static const httpd_uri_t s_routes[] = {
 #define ROUTE_COUNT (sizeof(s_routes) / sizeof(s_routes[0]))
 
 // ── Server Start ───────────────────────────────────────────────
-void http_server_start(void)
+esp_err_t http_server_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port      = 80;
@@ -938,15 +938,20 @@ void http_server_start(void)
     config.stack_size       = 8192;
 
     httpd_handle_t server = NULL;
-    ESP_ERROR_CHECK(httpd_start(&server, &config));
+    ESP_LOGI(TAG, "HTTP start: internal free=%u largest=%u stack=%u", unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)), unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)), unsigned(config.stack_size));
+    const esp_err_t start_error=httpd_start(&server, &config);
+    if(start_error!=ESP_OK){ESP_LOGE(TAG,"HTTP start failed: %s; no reboot",esp_err_to_name(start_error));return start_error;}
 
     for (size_t i = 0; i < ROUTE_COUNT; i++) {
         esp_err_t err = httpd_register_uri_handler(server, &s_routes[i]);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to register route %s: %s",
+            ESP_LOGE(TAG, "Failed to register route %s: %s",
                      s_routes[i].uri, esp_err_to_name(err));
+            httpd_stop(server);
+            return err;
         }
     }
 
     ESP_LOGI(TAG, "HTTP server started on port 80 (%zu routes)", ROUTE_COUNT);
+    return ESP_OK;
 }
