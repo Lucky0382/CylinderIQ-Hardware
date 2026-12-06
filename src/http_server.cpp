@@ -786,7 +786,8 @@ static esp_err_t handler_thermal_analysis(httpd_req_t* req){
     if(memchr(body.get(),0,n))return send_json_response(req,400,"{}");
     body[n]=0;std::unique_ptr<cJSON,decltype(&cJSON_Delete)> root(cJSON_ParseWithOpts(body.get(),nullptr,1),&cJSON_Delete);
     if(!ciq::commissioning_authorized(token))return commissioning_denied(req);
-    int status=503;auto* o=req->user_ctx==reinterpret_cast<void*>(6)?ciq::budget_request(root.get(),status):
+    int status=503;auto* o=req->user_ctx==reinterpret_cast<void*>(7)?ciq::spool_verify_receipt(root.get(),status):
+        req->user_ctx==reinterpret_cast<void*>(6)?ciq::budget_request(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(5)?ciq::standing_loss_request(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(4)?ciq::meter_interval_request(root.get(),status):
         req->user_ctx==reinterpret_cast<void*>(3)?ciq::energy_request(root.get(),status):
@@ -807,6 +808,7 @@ static esp_err_t handler_spool_segment(httpd_req_t* req){
     httpd_resp_set_hdr(req,"Cache-Control","no-store");return send_archive_json(req,status,o);
 }
 static const httpd_uri_t s_routes[] = {
+    { .uri = "/api/v1/spool/verify", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = reinterpret_cast<void*>(7) },
     { .uri = "/api/v1/spool/info", .method = HTTP_GET, .handler = handler_spool_info, .user_ctx = NULL },
     { .uri = "/api/v1/spool/segment", .method = HTTP_GET, .handler = handler_spool_segment, .user_ctx = NULL },
     { .uri = "/api/v1/calibration/analyse", .method = HTTP_POST, .handler = handler_thermal_analysis, .user_ctx = NULL },

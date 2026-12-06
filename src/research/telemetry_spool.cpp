@@ -1,5 +1,8 @@
 #include "telemetry_spool.hpp"
 #include "diagnostics.hpp"
+#include "tap_event_store.hpp"
+#include "mbedtls/md.h"
+#include <memory>
 #include "esp_partition.h"
 #include "esp_app_desc.h"
 #include "esp_timer.h"
@@ -112,6 +115,48 @@ cJSON* spool_status(){
         cJSON_AddBoolToObject(o,"reclamation_enabled",false);
     }
     xSemaphoreGive(mutex);return o;
+}
+cJSON* spool_verify_receipt(const cJSON* body,int& status){
+    auto error=[&](int code,const char* msg){status=code;auto* o=cJSON_CreateObject();if(o)cJSON_AddStringToObject(o,"error",msg);return o;};
+    const char* keys[]={"ledger_id","slot","boot_id","sha256","record_count"};
+    if(!cJSON_IsObject(body))return error(400,"invalid receipt");
+    unsigned mask=0;
+    for(auto* p=body->child;p;p=p->next){
+        unsigned i=0;while(i<5&&(!p->string||std::strcmp(p->string,keys[i])))++i;
+        if(i==5||(mask&(1u<<i)))return error(400,"unknown or duplicate field");
+        mask|=1u<<i;
+    }
+    if(mask!=31)return error(400,"missing field");
+    auto field=[&](const char* k){return cJSON_GetObjectItemCaseSensitive(body,k);};
+    auto hex=[&](const char* k,size_t n){const auto* p=field(k);if(!cJSON_IsString(p)||std::strlen(p->valuestring)!=n)return false;
+        for(const char* c=p->valuestring;*c;++c)if(!((*c>='0'&&*c<='9')||(*c>='a'&&*c<='f')))return false;
+        return true;};
+    auto* sn=field("slot");auto* rn=field("record_count");
+    if(!hex("ledger_id",32)||!hex("boot_id",32)||!hex("sha256",64)||!cJSON_IsNumber(sn)||sn->valuedouble!=sn->valueint||
+       sn->valueint<0||sn->valueint>=int(sectors)||!cJSON_IsNumber(rn)||rn->valuedouble!=rn->valueint||rn->valueint<1||rn->valueint>100)
+        return error(400,"invalid receipt identity");
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> ledger(tap_event_status(),&cJSON_Delete);
+    const auto* id=ledger?cJSON_GetObjectItemCaseSensitive(ledger.get(),"ledger_id"):nullptr;
+    if(!cJSON_IsString(id)||!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ledger.get(),"storage_ok"))||
+       std::strcmp(id->valuestring,field("ledger_id")->valuestring))return error(409,"ledger mismatch");
+    if(!mutex||!part)return error(503,"spool unavailable");
+    std::unique_ptr<SpoolSector> b(new(std::nothrow) SpoolSector);if(!b)return error(503,"allocation failed");
+    const unsigned slot=unsigned(sn->valueint);
+    xSemaphoreTake(mutex,portMAX_DELAY);
+    const bool valid=read(slot,*b)&&inspect_sector(*b,slot)==SectorState::valid;
+    xSemaphoreGive(mutex);
+    if(!valid)return error(409,"sector unavailable");
+    uint8_t digest[32];const auto* md=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if(!md||mbedtls_md(md,b->data(),b->size(),digest))return error(503,"hash failed");
+    char sha[65],epoch[33];ciqdiag::hex(digest,32,sha);ciqdiag::hex(b->data()+8,16,epoch);
+    if(std::strcmp(sha,field("sha256")->valuestring)||std::strcmp(epoch,field("boot_id")->valuestring)||
+       spool_get(b->data()+62,2)!=unsigned(rn->valueint))return error(409,"sector receipt mismatch");
+    auto* o=cJSON_CreateObject();if(!o)return nullptr;
+    cJSON_AddNumberToObject(o,"v",1);cJSON_AddBoolToObject(o,"verified",true);
+    cJSON_AddBoolToObject(o,"reclamation_enabled",false);cJSON_AddBoolToObject(o,"erased",false);
+    cJSON_AddStringToObject(o,"ledger_id",id->valuestring);cJSON_AddNumberToObject(o,"slot",slot);
+    cJSON_AddStringToObject(o,"boot_id",epoch);cJSON_AddStringToObject(o,"sha256",sha);cJSON_AddNumberToObject(o,"record_count",rn->valueint);
+    status=200;return o;
 }
 cJSON* spool_segment(unsigned slot,int& status){
     status=503;if(!mutex||!part||slot>=sectors)return nullptr;
