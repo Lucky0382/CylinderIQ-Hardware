@@ -317,8 +317,26 @@ static esp_err_t commissioning_denied(httpd_req_t* req) {
     return send_json_response(req,403,"{\"error\":\"commissioning token required or expired\"}");
 }
 static esp_err_t handler_commissioning_status(httpd_req_t* req) {
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    char token[33]{};
+    if(commissioning_token(req,token))
+        return send_json_response(req,200,"{\"open\":true,\"authorized\":true,\"mode\":\"physical_bench\"}");
     return send_json_response(req,200,ciq::commissioning_is_open()?
-        "{\"open\":true,\"mode\":\"physical_bench\"}":"{\"open\":false,\"mode\":\"physical_bench\"}");
+        "{\"open\":true,\"authorized\":false,\"mode\":\"physical_bench\"}":"{\"open\":false,\"authorized\":false,\"mode\":\"physical_bench\"}");
+}
+static esp_err_t handler_commissioning_request(httpd_req_t* req) {
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    // Custom header prevents ordinary cross-site form posts. Do not expose
+    // this route to the internet; local HTTP is not confidential.
+    char intent[16]{};
+    if(req->content_len||httpd_req_get_hdr_value_str(req,"X-CIQ-Intent",intent,sizeof(intent))!=ESP_OK||
+       strcmp(intent,"commission")!=0)
+        return send_json_response(req,400,"{\"error\":\"invalid request\"}");
+    char token[33]{};
+    if(!ciq::commissioning_request(token))
+        return send_json_response(req,409,"{\"error\":\"another request or session is active\"}");
+    char body[100];snprintf(body,sizeof(body),"{\"token\":\"%s\",\"expires_ms\":60000}",token);
+    return send_json_response(req,200,body);
 }
 static esp_err_t handler_commissioning_close(httpd_req_t* req) {
     char token[33]{};
@@ -924,6 +942,7 @@ static const httpd_uri_t s_routes[] = {
     { .uri = "/api/v1/zigbee/roles", .method = HTTP_POST, .handler = handler_zigbee_roles, .user_ctx = NULL },
     { .uri = "/api/v1/zigbee/join", .method = HTTP_GET, .handler = handler_zigbee_join_status, .user_ctx = NULL },
     { .uri = "/api/v1/commissioning/status", .method = HTTP_GET, .handler = handler_commissioning_status, .user_ctx = NULL },
+    { .uri = "/api/v1/commissioning/request", .method = HTTP_POST, .handler = handler_commissioning_request, .user_ctx = NULL },
     { .uri = "/api/v1/commissioning/close", .method = HTTP_POST, .handler = handler_commissioning_close, .user_ctx = NULL },
     { .uri = "/api/v1/sensors/assign", .method = HTTP_POST, .handler = handler_sensor_assign, .user_ctx = NULL },
     { .uri = "/api/v1/sensors/rescan", .method = HTTP_POST, .handler = handler_commissioning_rescan, .user_ctx = NULL },

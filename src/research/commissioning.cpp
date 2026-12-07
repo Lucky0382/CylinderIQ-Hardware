@@ -17,6 +17,7 @@ namespace ciq {
 static constexpr gpio_num_t commissioning_pin=GPIO_NUM_4;
 static CommissioningGesture gesture;
 static CommissioningGate gate;
+static CommissioningRequest pending;
 static SemaphoreHandle_t lock=nullptr;
 static void request_join_window(bool open) {
     int status=503;char* response=nullptr;
@@ -34,13 +35,23 @@ static void commissioning_task(void*) {
             char token[33]{};
             for(size_t i=0;i<sizeof(random);++i)
                 snprintf(token+i*2,3,"%02x",static_cast<unsigned>(random[i]));
-            xSemaphoreTake(lock,portMAX_DELAY);gate.open(token,now_ms());xSemaphoreGive(lock);
-            // Physical USB/serial console only. Do not expose this in telemetry.
-            printf("\nCIQ commissioning token (5 minutes): %s\n",token);
-            fflush(stdout);
-            // Pairing requires only the external button; serial token is for role edits.
-            request_join_window(true);
-            if(!commissioning_is_open())request_join_window(false);
+            xSemaphoreTake(lock,portMAX_DELAY);
+            const auto now=now_ms();
+            const bool browser=pending.consume(token,now);
+            // Do not replace an active session on a second physical hold.
+            const bool opened=!gate.active(now);
+            if(opened)gate.open(token,now);
+            xSemaphoreGive(lock);
+            if(opened){
+                // Browser request grants role editing only; never opens Zigbee joining.
+                if(!browser){
+                    printf("\nCIQ commissioning token (5 minutes): %s\n",token);
+                    fflush(stdout);
+                    request_join_window(true);
+                    if(!commissioning_is_open())request_join_window(false);
+                }
+            }
+            std::memset(token,0,sizeof(token));
         }
         xSemaphoreTake(lock,portMAX_DELAY);
         if(!gate.active(now_ms()))gate.close();
@@ -73,9 +84,21 @@ bool commissioning_is_open() {
     xSemaphoreTake(lock,portMAX_DELAY);
     const bool open=gate.active(now_ms());xSemaphoreGive(lock);return open;
 }
+bool commissioning_request(char (&token)[33]) {
+    if(!lock)return false;
+    uint8_t random[16];esp_fill_random(random,sizeof(random));
+    for(size_t i=0;i<sizeof(random);++i)
+        snprintf(token+i*2,3,"%02x",static_cast<unsigned>(random[i]));
+    xSemaphoreTake(lock,portMAX_DELAY);
+    const auto now=now_ms();
+    const bool ok=!gate.active(now)&&pending.request(token,now);
+    xSemaphoreGive(lock);
+    if(!ok)std::memset(token,0,sizeof(token));
+    return ok;
+}
 void commissioning_close() {
     if(!lock)return;
-    xSemaphoreTake(lock,portMAX_DELAY);gate.close();xSemaphoreGive(lock);
+    xSemaphoreTake(lock,portMAX_DELAY);gate.close();pending.clear();xSemaphoreGive(lock);
     request_join_window(false);
 }
 }

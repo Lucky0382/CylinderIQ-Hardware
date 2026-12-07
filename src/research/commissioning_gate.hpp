@@ -26,6 +26,26 @@ private:
     uint64_t since_=0,last_=0;
 };
 
+// Single pending browser capability, granted only by a subsequent physical gesture.
+class CommissioningRequest {
+public:
+    bool pending(uint64_t now) const {
+        return token_[0] && now>=created_ && now-created_<60000;
+    }
+    bool request(const char* token,uint64_t now) {
+        if(pending(now)||!token||std::strlen(token)!=commissioning_token_chars)return false;
+        std::memcpy(token_,token,commissioning_token_chars+1);created_=now;return true;
+    }
+    bool consume(char* out,uint64_t now) {
+        const bool valid=pending(now);
+        if(valid)std::memcpy(out,token_,commissioning_token_chars+1);
+        clear();return valid;
+    }
+    void clear(){std::memset(token_,0,sizeof(token_));created_=0;}
+private:
+    char token_[commissioning_token_chars+1]{};
+    uint64_t created_=0;
+};
 class CommissioningGate {
 public:
     void open(const char* token,uint64_t now) {
