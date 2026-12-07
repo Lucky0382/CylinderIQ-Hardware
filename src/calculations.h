@@ -14,6 +14,8 @@ typedef struct {
     float tundish_surge_delta;
     bool flow_known,flow_active,held,settling_timeout;
     uint64_t flow_edge_ms,flow_sequence,sample_ms;
+    bool flow_raw_high;
+    uint64_t flow_raw_samples,flow_raw_edges;
     uint32_t sensor_revision;
     int phase; // 0 idle, 1 flowing, 2 settling, 3 flow_unknown
     float flow_rate_lpm;

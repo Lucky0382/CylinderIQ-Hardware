@@ -698,6 +698,11 @@ static esp_err_t handler_diagnostics_s3(httpd_req_t* req){
         cJSON_AddBoolToObject(health,"calculation_valid",calc.valid);
         cJSON_AddBoolToObject(health,"held",calc.held);
         cJSON_AddBoolToObject(health,"flow_known",calc.flow_known);
+        if(calc.flow_raw_samples)cJSON_AddNumberToObject(health,"flow_raw_level",calc.flow_raw_high?1:0);
+        else cJSON_AddNullToObject(health,"flow_raw_level");
+        ciqdiag::add_u64(health,"flow_raw_samples",calc.flow_raw_samples);
+        ciqdiag::add_u64(health,"flow_raw_edges",calc.flow_raw_edges);
+        ciqdiag::add_u64(health,"flow_sequence",calc.flow_sequence);
         cJSON_AddBoolToObject(health,"leak_known",calc.leak_known);
         if(calc.leak_known)cJSON_AddBoolToObject(health,"leak_wet",calc.leak_wet);
         else cJSON_AddNullToObject(health,"leak_wet");

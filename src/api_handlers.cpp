@@ -90,6 +90,12 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddStringToObject(s,"flow_edge_mono_ms",stamp);
     snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->flow_sequence));
     cJSON_AddStringToObject(s,"flow_sequence",stamp);
+    if(r->flow_raw_samples)cJSON_AddNumberToObject(s,"flow_raw_level",r->flow_raw_high?1:0);
+    else cJSON_AddNullToObject(s,"flow_raw_level");
+    snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->flow_raw_samples));
+    cJSON_AddStringToObject(s,"flow_raw_samples",stamp);
+    snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->flow_raw_edges));
+    cJSON_AddStringToObject(s,"flow_raw_edges",stamp);
     snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->leak_count));
     cJSON_AddStringToObject(s,"leak_count",stamp);
     snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->leak_last_ms));

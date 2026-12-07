@@ -5,6 +5,8 @@ namespace ciq {
 struct FlowInputState {
     bool known=false, active=false, changed=false;
     uint64_t edge_ms=0, sequence=0;
+    bool raw_high=false;
+    uint64_t raw_samples=0,raw_edges=0;
 };
 // Single owner. Pass the raw GPIO level (LOW = flow).
 // An initial debounced state is not an observed physical edge.
@@ -18,6 +20,8 @@ public:
             *this=FlowInput(debounce_ms_);
             return state_;
         }
+        if(state_.raw_samples&&state_.raw_high!=gpio_high)++state_.raw_edges;
+        state_.raw_high=gpio_high;++state_.raw_samples;
         last_ms_=now;
         if(!initialized_ || raw_active!=candidate_) {
             initialized_=true;candidate_=raw_active;candidate_since_=now;

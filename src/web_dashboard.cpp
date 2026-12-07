@@ -53,7 +53,7 @@ async function liveTick(){
  el("live-status").textContent="Connected · updated "+new Date().toLocaleTimeString();el("live-status").className="good";
  el("live-flow").textContent=flow?(s.flow_active?"FLOWING":"NO FLOW"):"Unknown";
  el("flow-tile").className="tile"+(flow&&s.flow_active?" active":"");
- el("flow-detail").textContent=flow?"Transitions this boot: "+s.flow_sequence:"Input unavailable";
+ el("flow-detail").textContent=(s.flow_raw_level===1?"GPIO HIGH":s.flow_raw_level===0?"GPIO LOW":"GPIO unavailable")+" · Raw edges: "+(s.flow_raw_edges??"—")+" · Debounced: "+(s.flow_sequence??"—")+" · Samples: "+(s.flow_raw_samples??"—");
  if(wet)priorWet=s.leak_wet;else if(s.leak_last_detected_wet===true)priorWet=true;
  el("live-leak").textContent=wet?(s.leak_wet?"WET":"DRY INPUT"):"Unknown";
  el("leak-tile").className="tile"+(priorWet?" wet":"");

@@ -44,13 +44,18 @@ void calc_init(void) {
     s_result=empty_result();
     int profile=nvs_get_active_profile();
     if(profile>=0&&profile<=2){s_shower=nvs_get_preset(profile,"shower");s_bath=nvs_get_preset(profile,"bath");}
-    const auto err=ciq::flow_gpio_init();
-    if(err!=ESP_OK)ESP_LOGE(TAG,"GPIO13 initialization failed: %s",esp_err_to_name(err));
+    // Flow GPIO is initialized by the calculation owner after peripheral startup.
     const auto leak_err=ciq::leak_gpio_init();
     if(leak_err!=ESP_OK)ESP_LOGE(TAG,"GPIO6 leak ADC initialization failed: %s",esp_err_to_name(leak_err));
 }
 void calc_run(void) {
     if(!s_mutex)return;
+    static bool flow_initialized=false;
+    if(!flow_initialized){
+        flow_initialized=true;
+        const auto err=ciq::flow_gpio_init();
+        if(err!=ESP_OK)ESP_LOGE(TAG,"GPIO13 initialization failed: %s",esp_err_to_name(err));
+    }
     const auto flow=ciq::flow_gpio_poll();
     const auto s=sensors_get();
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
@@ -82,6 +87,7 @@ void calc_run(void) {
     r.tundish_surge_delta=surge;
     r.flow_known=flow.known;r.flow_active=flow.known&&flow.active;
     r.flow_edge_ms=flow.edge_ms;r.flow_sequence=flow.sequence;
+    r.flow_raw_high=flow.raw_high;r.flow_raw_samples=flow.raw_samples;r.flow_raw_edges=flow.raw_edges;
     r.sample_ms=s.sample_ms;r.sensor_revision=s.config_revision;
     r.phase=static_cast<int>(g.phase);r.held=g.held;r.settling_timeout=g.timed_out;
     r.actual_usable_litres=value(g.raw);r.ha_reference_litres=value(reference);
@@ -122,7 +128,7 @@ calc_result_t calc_get(void) {
     xSemaphoreTake(s_mutex,portMAX_DELAY);auto r=s_result;xSemaphoreGive(s_mutex);
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
     if(!r.initialized||now<r.live_sample_ms||now-r.live_sample_ms>2000){
-        r.flow_known=false;r.leak_known=false;r.leak_adc=-1;
+        r.flow_known=false;r.flow_raw_samples=0;r.leak_known=false;r.leak_adc=-1;
         r.valid=false;r.phase=3;r.held=true;
         r.usable_litres=NAN;r.actual_usable_litres=NAN;r.ha_reference_litres=NAN;
     }
