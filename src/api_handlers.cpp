@@ -6,6 +6,7 @@
 #include "calculations.h"
 #include "nvs_store.h"
 #include "sensors.h"
+#include "research/flow_gpio.hpp"
 
 #include <string.h>
 #include <stdlib.h>
@@ -120,6 +121,23 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddStringToObject(s,"leak_status",r->leak_known?(r->leak_wet?"wet":"dry_input"):"unknown");
     cJSON_AddNumberToObject(s,"leak_gpio",6);
     cJSON_AddNumberToObject(s,"flow_gpio",13);
+    // Independent current register readback, not the stored calculation snapshot.
+    const auto hw=ciq::input_register_snapshot();
+    auto* pins=cJSON_AddObjectToObject(s,"input_hardware");
+    if(pins){
+        cJSON_AddBoolToObject(pins,"flow_config_ok",hw.flow_config_ok());
+        cJSON_AddBoolToObject(pins,"flow_input_enabled",hw.digital_input_enabled);
+        cJSON_AddBoolToObject(pins,"flow_output_enabled",hw.digital_output_enabled);
+        cJSON_AddBoolToObject(pins,"flow_rtc_selected",hw.rtc_selected);
+        cJSON_AddBoolToObject(pins,"flow_gpio_function",hw.digital_gpio_function);
+        cJSON_AddNumberToObject(pins,"flow_register_level",hw.gpio13_register_high?1:0);
+        cJSON_AddNumberToObject(pins,"flow_direct_level",hw.gpio13_api_high?1:0);
+        cJSON_AddBoolToObject(pins,"leak_rtc_selected",hw.leak_rtc_selected);
+        cJSON_AddBoolToObject(pins,"leak_pullup_enabled",hw.leak_pullup_enabled);
+        cJSON_AddNumberToObject(pins,"gpio13_mux_reg",hw.gpio13_mux);
+        cJSON_AddNumberToObject(pins,"gpio13_rtc_reg",hw.gpio13_rtc);
+        cJSON_AddNumberToObject(pins,"gpio6_rtc_reg",hw.gpio6_rtc);
+    }
     cJSON_AddStringToObject(s, "actuator_mode", "monitor_only");
     cJSON_AddNumberToObject(s, "flow_rate",         roundf(r->flow_rate_lpm * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "snapshot_usable",   roundf(r->snapshot_usable * 10.0f) / 10.0f);

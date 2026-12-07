@@ -44,9 +44,7 @@ void calc_init(void) {
     s_result=empty_result();
     int profile=nvs_get_active_profile();
     if(profile>=0&&profile<=2){s_shower=nvs_get_preset(profile,"shower");s_bath=nvs_get_preset(profile,"bath");}
-    // Flow GPIO is initialized by the calculation owner after peripheral startup.
-    const auto leak_err=ciq::leak_gpio_init();
-    if(leak_err!=ESP_OK)ESP_LOGE(TAG,"GPIO6 leak ADC initialization failed: %s",esp_err_to_name(leak_err));
+    // Both inputs are initialized in the calculation owner after other peripherals.
 }
 void calc_run(void) {
     if(!s_mutex)return;
@@ -55,6 +53,10 @@ void calc_run(void) {
         flow_initialized=true;
         const auto err=ciq::flow_gpio_init();
         if(err!=ESP_OK)ESP_LOGE(TAG,"GPIO13 initialization failed: %s",esp_err_to_name(err));
+        // IDF 5.2.1 RTC-to-digital mux selection clears the shared RTC
+        // iomux clock enable. Initialize the analogue pad after digital pins.
+        const auto leak_err=ciq::leak_gpio_init();
+        if(leak_err!=ESP_OK)ESP_LOGE(TAG,"GPIO6 leak ADC initialization failed: %s",esp_err_to_name(leak_err));
     }
     const auto flow=ciq::flow_gpio_poll();
     const auto s=sensors_get();

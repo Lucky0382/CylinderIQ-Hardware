@@ -8,8 +8,8 @@ static const char s_dashboard_html[] = R"CIQHTML(<!doctype html>
 .livegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.tile{border:1px solid #344354;border-radius:10px;padding:12px;background:#101722}.tile strong{display:block;font-size:22px;margin-top:6px}.tile small{color:#b6c3d3}.alarm{border:2px solid #ef7474;background:#431f25;padding:12px;border-radius:8px;color:#ffd5d0;font-weight:bold}.alarm[hidden]{display:none}.tile.active{border-color:#55b9f3}.tile.wet{border-color:#ef7474;background:#431f25}
 </style></head><body><main><h1>CylinderIQ</h1><p>RESEARCH EDITION · Local commissioning</p>
 <section id="live-panel"><h2>Live cylinder monitoring</h2><p id="live-status" role="status">Connecting…</p><div id="leak-banner" class="alarm" role="alert" hidden></div><div class="livegrid">
-<div class="tile" id="flow-tile"><small>Mains flow · GPIO13</small><strong id="live-flow">Unknown</strong><p id="flow-detail">No sample</p></div>
-<div class="tile" id="leak-tile"><small>Leak rope · GPIO6</small><strong id="live-leak">Unknown</strong><p id="leak-detail">No sample</p></div>
+<div class="tile" id="flow-tile"><small>Mains flow · GPIO13</small><strong id="live-flow">Unknown</strong><p id="flow-detail">No sample</p><pre id="flow-hardware">No hardware readback</pre></div>
+<div class="tile" id="leak-tile"><small>Leak rope · GPIO6</small><strong id="live-leak">Unknown</strong><p id="leak-detail">No sample</p><pre id="leak-hardware">No hardware readback</pre></div>
 <div class="tile"><small>Usable hot water · estimate</small><strong id="live-volume">—</strong><p id="volume-detail">No valid estimate</p></div>
 <div class="tile"><small>Calculation phase</small><strong id="live-phase">Unknown</strong><p id="phase-detail"></p></div>
 </div><h2>Live temperatures</h2><div class="livegrid"><div class="tile"><small>Hot outlet</small><strong id="live-hot">—</strong></div><div class="tile"><small>Cylinder inlet</small><strong id="live-inlet">—</strong></div><div class="tile"><small>Mains supply</small><strong id="live-mains">—</strong></div><div class="tile"><small>Tundish</small><strong id="live-tundish">—</strong></div></div><p>Live input updates approximately every second. Flow indicates mains movement, not necessarily a hot draw. A dry leak input cannot distinguish a disconnected rope. Alerts are local to this open page; no remote push or automatic valve action.</p></section>
@@ -36,6 +36,7 @@ function liveUnavailable(reason){
  el("live-flow").textContent="Unknown";el("live-leak").textContent="Unknown";
  el("live-phase").textContent="Unknown";el("live-volume").textContent="—";
  el("flow-detail").textContent="No fresh input";el("leak-detail").textContent="No fresh input";
+ el("flow-hardware").textContent=el("leak-hardware").textContent="No fresh hardware readback";
  el("volume-detail").textContent="No fresh estimate";el("phase-detail").textContent="";
  for(const id of ["live-hot","live-inlet","live-mains","live-tundish"])el(id).textContent="—";
  el("flow-tile").className="tile";el("leak-tile").className="tile";
@@ -53,6 +54,14 @@ async function liveTick(){
  el("live-status").textContent="Connected · updated "+new Date().toLocaleTimeString();el("live-status").className="good";
  el("live-flow").textContent=flow?(s.flow_active?"FLOWING":"NO FLOW"):"Unknown";
  el("flow-tile").className="tile"+(flow&&s.flow_active?" active":"");
+ const hw=s.input_hardware;
+ if(hw){
+   el("flow-hardware").textContent="Register: "+hw.flow_register_level+" | Direct: "+hw.flow_direct_level+"\nInput: "+(hw.flow_input_enabled?"enabled":"DISABLED")+" | Output: "+(hw.flow_output_enabled?"ENABLED":"off")+"\nMux: "+(hw.flow_rtc_selected?"RTC":hw.flow_gpio_function?"GPIO":"other")+"\nIO MUX: 0x"+hw.gpio13_mux_reg.toString(16)+" | RTC: 0x"+hw.gpio13_rtc_reg.toString(16);
+   el("flow-hardware").className=hw.flow_config_ok?"muted":"bad";
+   if(!hw.flow_config_ok)el("live-flow").textContent="INPUT CONFIG ERROR";
+   el("leak-hardware").textContent="RTC mux: "+(hw.leak_rtc_selected?"selected":"NOT SELECTED")+" | Pull-up: "+(hw.leak_pullup_enabled?"enabled":"DISABLED")+"\nRTC: 0x"+hw.gpio6_rtc_reg.toString(16);
+   el("leak-hardware").className=hw.leak_rtc_selected&&hw.leak_pullup_enabled?"muted":"bad";
+ }else{el("flow-hardware").textContent=el("leak-hardware").textContent="Hardware readback unavailable";}
  el("flow-detail").textContent=(s.flow_raw_level===1?"GPIO HIGH":s.flow_raw_level===0?"GPIO LOW":"GPIO unavailable")+" · Raw edges: "+(s.flow_raw_edges??"—")+" · Debounced: "+(s.flow_sequence??"—")+" · Samples: "+(s.flow_raw_samples??"—");
  if(wet)priorWet=s.leak_wet;else if(s.leak_last_detected_wet===true)priorWet=true;
  el("live-leak").textContent=wet?(s.leak_wet?"WET":"DRY INPUT"):"Unknown";
