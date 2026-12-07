@@ -499,7 +499,8 @@ static esp_err_t handler_get_research_sensors(httpd_req_t* req) {
     cJSON_AddNumberToObject(root,"revision",rev);
     cJSON_AddBoolToObject(root,"storage_ok",storage);
     cJSON_AddBoolToObject(root,"bus_ok",bus);
-    cJSON_AddStringToObject(root,"leak_status","not_installed");
+    const auto live=calc_get();
+    cJSON_AddStringToObject(root,"leak_status",live.leak_known?(live.leak_wet?"wet":"dry_input"):"unknown");
     cJSON_AddNumberToObject(root,"capacity",ciq::registry_capacity);
     cJSON_AddNumberToObject(root,"count",reg->count());
     cJSON_AddNumberToObject(root,"offset",offset);
@@ -697,6 +698,9 @@ static esp_err_t handler_diagnostics_s3(httpd_req_t* req){
         cJSON_AddBoolToObject(health,"calculation_valid",calc.valid);
         cJSON_AddBoolToObject(health,"held",calc.held);
         cJSON_AddBoolToObject(health,"flow_known",calc.flow_known);
+        cJSON_AddBoolToObject(health,"leak_known",calc.leak_known);
+        if(calc.leak_known)cJSON_AddBoolToObject(health,"leak_wet",calc.leak_wet);
+        else cJSON_AddNullToObject(health,"leak_wet");
         ciqdiag::add_u64(health,"sample_ms",calc.sample_ms);
         auto registry=std::unique_ptr<ciq::SensorRegistry>(new(std::nothrow) ciq::SensorRegistry);
         uint32_t revision=0;bool storage_ok=false,bus_ok=false;

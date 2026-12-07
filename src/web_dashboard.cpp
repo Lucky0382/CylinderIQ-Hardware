@@ -5,7 +5,14 @@ static const char s_dashboard_html[] = R"CIQHTML(<!doctype html>
 <title>CylinderIQ Research Edition</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#101722;color:#e8eef5;font:15px system-ui,sans-serif}main{max-width:880px;margin:auto;padding:20px}h1{font-size:26px;margin:0}h2{font-size:18px}p{line-height:1.5;color:#b6c3d3}section{border:1px solid #344354;background:#192330;padding:16px;border-radius:12px;margin-top:16px}button,input,select{font:inherit;border:1px solid #4e7497;border-radius:8px;background:#223d58;color:white;padding:10px}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px monospace;line-height:1.6}article{border-top:1px solid #344354;padding:12px 0;overflow-wrap:anywhere}.muted{color:#b6c3d3}.bad{color:#ffb4a9}.good{color:#9fe6b0}a{color:#a9d6ff}label{display:flex;flex-direction:column;gap:4px;margin:6px 0}input,select{max-width:100%;width:100%}input[type=checkbox]{width:auto}fieldset{border:0;padding:0;margin:8px 0}fieldset:disabled{opacity:.65}.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}.checks{display:flex;gap:15px}.checks label{display:block}button{margin:4px 4px 4px 0}
+.livegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.tile{border:1px solid #344354;border-radius:10px;padding:12px;background:#101722}.tile strong{display:block;font-size:22px;margin-top:6px}.tile small{color:#b6c3d3}.alarm{border:2px solid #ef7474;background:#431f25;padding:12px;border-radius:8px;color:#ffd5d0;font-weight:bold}.alarm[hidden]{display:none}.tile.active{border-color:#55b9f3}.tile.wet{border-color:#ef7474;background:#431f25}
 </style></head><body><main><h1>CylinderIQ</h1><p>RESEARCH EDITION · Local commissioning</p>
+<section id="live-panel"><h2>Live cylinder monitoring</h2><p id="live-status" role="status">Connecting…</p><div id="leak-banner" class="alarm" role="alert" hidden></div><div class="livegrid">
+<div class="tile" id="flow-tile"><small>Mains flow · GPIO13</small><strong id="live-flow">Unknown</strong><p id="flow-detail">No sample</p></div>
+<div class="tile" id="leak-tile"><small>Leak rope · GPIO6</small><strong id="live-leak">Unknown</strong><p id="leak-detail">No sample</p></div>
+<div class="tile"><small>Usable hot water · estimate</small><strong id="live-volume">—</strong><p id="volume-detail">No valid estimate</p></div>
+<div class="tile"><small>Calculation phase</small><strong id="live-phase">Unknown</strong><p id="phase-detail"></p></div>
+</div><h2>Live temperatures</h2><div class="livegrid"><div class="tile"><small>Hot outlet</small><strong id="live-hot">—</strong></div><div class="tile"><small>Cylinder inlet</small><strong id="live-inlet">—</strong></div><div class="tile"><small>Mains supply</small><strong id="live-mains">—</strong></div><div class="tile"><small>Tundish</small><strong id="live-tundish">—</strong></div></div><p>Live input updates approximately every second. Flow indicates mains movement, not necessarily a hot draw. A dry leak input cannot distinguish a disconnected rope. Alerts are local to this open page; no remote push or automatic valve action.</p></section>
 <section><button id="unlock">Unlock sensor commissioning</button><button id="close" disabled>Lock configuration</button><p id="auth" role="status">Read-only until physically authorised.</p><p>Use the external commissioning button, not reset or boot. Hold for 3 seconds after requesting access. Access expires after 5 minutes. Use only on a trusted local network.</p></section>
 <section><h2>OneWire sensor registry</h2><button id="refresh">Refresh health and sensors</button><p id="state" role="status">Checking local HTTP...</p><p id="registry">Not yet checked.</p><div id="sensors"></div><p>Identify sensors physically before assigning roles. Required temperature channels use a 1-second interval. Save each sensor individually; no automatic mapping.</p></section>
 <section><h2>S3 health</h2><pre id="health">Not yet checked.</pre><a href="/api/v1/diagnostics/s3">S3 diagnostics</a> · <a href="/api/v1/diagnostics/c6">C6 diagnostics</a> · <a href="/api/v1/ota/status">OTA status</a> · <a href="/api/v1/sensors">Registry JSON</a></section>
@@ -22,6 +29,49 @@ async function request(path,options={},json=true){
  return result;
  }finally{clearTimeout(timer);}
 }
+let liveLast=0,liveBusy=false,priorWet=false;
+function showValue(id,v,suffix){el(id).textContent=typeof v==="number"&&Number.isFinite(v)?v.toFixed(1)+suffix:"—";}
+function liveUnavailable(reason){
+ el("live-status").textContent=reason;el("live-status").className="bad";
+ el("live-flow").textContent="Unknown";el("live-leak").textContent="Unknown";
+ el("live-phase").textContent="Unknown";el("live-volume").textContent="—";
+ el("flow-detail").textContent="No fresh input";el("leak-detail").textContent="No fresh input";
+ el("volume-detail").textContent="No fresh estimate";el("phase-detail").textContent="";
+ for(const id of ["live-hot","live-inlet","live-mains","live-tundish"])el(id).textContent="—";
+ el("flow-tile").className="tile";el("leak-tile").className="tile";
+ if(priorWet){el("leak-banner").hidden=false;el("leak-banner").textContent="LEAK LAST DETECTED — connection or input lost. Check installation.";}
+ else{el("leak-banner").hidden=true;}
+}
+async function liveTick(){
+ if(!liveBusy){
+ liveBusy=true;
+ try{
+ const s=await request("/sensors");
+ if(typeof s.flow_known!=="boolean"||typeof s.leak_known!=="boolean")throw Error("Live input schema unavailable");
+ liveLast=Date.now();
+ const flow=s.flow_known&&typeof s.flow_active==="boolean",wet=s.leak_known&&typeof s.leak_wet==="boolean";
+ el("live-status").textContent="Connected · updated "+new Date().toLocaleTimeString();el("live-status").className="good";
+ el("live-flow").textContent=flow?(s.flow_active?"FLOWING":"NO FLOW"):"Unknown";
+ el("flow-tile").className="tile"+(flow&&s.flow_active?" active":"");
+ el("flow-detail").textContent=flow?"Transitions this boot: "+s.flow_sequence:"Input unavailable";
+ if(wet)priorWet=s.leak_wet;else if(s.leak_last_detected_wet===true)priorWet=true;
+ el("live-leak").textContent=wet?(s.leak_wet?"WET":"DRY INPUT"):"Unknown";
+ el("leak-tile").className="tile"+(priorWet?" wet":"");
+ el("leak-detail").textContent=(typeof s.leak_adc==="number"?"ADC "+s.leak_adc+" / 4095":"ADC unavailable")+" · detections this boot: "+s.leak_count;
+ const banner=el("leak-banner");banner.hidden=!priorWet;
+ if(priorWet)banner.textContent=wet?"LEAK DETECTED — inspect the rope and plumbing.":"LEAK LAST DETECTED — input unavailable. Check installation.";
+ showValue("live-volume",s.valid===true?s.usable_hot_litres:null," L");
+ el("volume-detail").textContent="Target "+s.desired_temp+" °C · "+(s.held?"held estimate":s.valid?"live estimate":"not valid");
+ el("live-phase").textContent=["Idle","Flowing","Settling","Unknown"][s.phase]||"Unknown";
+ el("phase-detail").textContent=s.settling_timeout?"Settling timed out":s.held?"Display held":"";
+ showValue("live-hot",s.hot_outlet," °C");showValue("live-inlet",s.cylinder_inlet," °C");
+ showValue("live-mains",s.mains_supply," °C");showValue("live-tundish",s.tundish," °C");
+ }catch(e){liveUnavailable("Live connection lost: "+e.message);}
+ finally{liveBusy=false;}
+ }
+ setTimeout(liveTick,1000);
+}
+setInterval(()=>{if(liveLast&&Date.now()-liveLast>3500)liveUnavailable("Live data stale — reconnecting");},1000);
 function authHeaders(){return {"Authorization":"Bearer "+token};}
 function controls(){
  el("unlock").disabled=busy||authorized||waitingUntil>Date.now();
@@ -122,6 +172,6 @@ async function refresh(rebuild=true){
 }
 el("refresh").onclick=()=>refresh();
 async function tick(){await checkAuth();await refresh(false);setTimeout(tick,5000);}
-refresh().then(()=>setTimeout(tick,5000));
+refresh().then(()=>setTimeout(tick,5000));liveTick();
 </script></main></body></html>)CIQHTML";
 const char *get_dashboard_html(void){return s_dashboard_html;}

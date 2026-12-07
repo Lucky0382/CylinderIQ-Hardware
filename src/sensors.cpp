@@ -351,8 +351,8 @@ void sensors_init(void) {
     int pin=nvs_get_ow_gpio();
     if(!sensors_gpio_allowed(pin))pin=7;
     configure_ow_pin(static_cast<gpio_num_t>(pin));
-    // No auto-probing of other GPIOs, no import of temperature-ranked roles,
-    // and no leak ADC initialization during this research installation.
+    // No auto-probing of other GPIOs or import of temperature-ranked roles.
+    // GPIO6 leak ADC is owned by the calculation supervisor.
 }
 
 void sensors_task(void*) {
@@ -465,7 +465,7 @@ sensor_map_t sensors_get_map(void) {
     sensor_map_t m{};
     xSemaphoreTake(s_mutex,portMAX_DELAY);
     m.mapped=true;m.from_nvs=s_from_nvs;m.bus_count=s_bus_count;
-    m.active_gpio=static_cast<int>(s_sensors_gpio);m.leak_gpio=-1;
+    m.active_gpio=static_cast<int>(s_sensors_gpio);m.leak_gpio=6;
     const auto now=now_ms();
     for(int i=0;i<SENSOR_COUNT;++i) {
         const auto* s=s_registry.assigned(legacy_roles[i]);

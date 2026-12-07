@@ -2,6 +2,7 @@
 #include "calculations.h"
 #include "research/research_thermal.hpp"
 #include "research/flow_gpio.hpp"
+#include "research/leak_gpio.hpp"
 #include "research/archive_runtime.hpp"
 #include "nvs_store.h"
 #include "esp_log.h"
@@ -30,7 +31,7 @@ static calc_result_t empty_result(){
     r.flow_rate_lpm=r.snapshot_usable=r.actual_usable_litres=NAN;
     r.ha_reference_litres=r.usable_litres=r.hot_pct=NAN;
     r.showers_remaining=r.baths_remaining=r.recovery_min=r.cost_pence=NAN;
-    r.tundish_surge_delta=NAN;r.phase=3;
+    r.tundish_surge_delta=NAN;r.phase=3;r.leak_adc=-1;
     r.target_c=s_config.target_c;r.capacity_l=s_config.capacity_l;
     for(size_t i=0;i<ciq::comparison_count;++i) {
         r.comparison_target_c[i]=ciq::comparison_targets[i];
@@ -45,6 +46,8 @@ void calc_init(void) {
     if(profile>=0&&profile<=2){s_shower=nvs_get_preset(profile,"shower");s_bath=nvs_get_preset(profile,"bath");}
     const auto err=ciq::flow_gpio_init();
     if(err!=ESP_OK)ESP_LOGE(TAG,"GPIO13 initialization failed: %s",esp_err_to_name(err));
+    const auto leak_err=ciq::leak_gpio_init();
+    if(leak_err!=ESP_OK)ESP_LOGE(TAG,"GPIO6 leak ADC initialization failed: %s",esp_err_to_name(leak_err));
 }
 void calc_run(void) {
     if(!s_mutex)return;
@@ -68,7 +71,12 @@ void calc_run(void) {
             surge=s.tundish-s_previous_tundish;
         s_previous_tundish=s.tundish;s_tundish_ms=s.tundish_sample_ms;
     }
+    const auto leak=ciq::leak_gpio_poll(now);
     auto r=empty_result();
+    r.live_sample_ms=now;
+    r.leak_known=leak.known;r.leak_adc=leak.adc;
+    r.leak_wet=leak.wet;r.leak_alert=leak.wet;
+    r.leak_count=leak.count;r.leak_last_ms=leak.last_wet_ms;
     r.hot_outlet=s.hot_outlet;r.cylinder_inlet=s.cylinder_inlet;
     r.mains_supply=s.mains_supply;r.tundish=s.tundish;
     r.tundish_surge_delta=surge;
@@ -111,6 +119,12 @@ void calc_run(void) {
 }
 calc_result_t calc_get(void) {
     if(!s_mutex)return empty_result();
-    xSemaphoreTake(s_mutex,portMAX_DELAY);const auto r=s_result;xSemaphoreGive(s_mutex);
+    xSemaphoreTake(s_mutex,portMAX_DELAY);auto r=s_result;xSemaphoreGive(s_mutex);
+    const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    if(!r.initialized||now<r.live_sample_ms||now-r.live_sample_ms>2000){
+        r.flow_known=false;r.leak_known=false;r.leak_adc=-1;
+        r.valid=false;r.phase=3;r.held=true;
+        r.usable_litres=NAN;r.actual_usable_litres=NAN;r.ha_reference_litres=NAN;
+    }
     return r;
 }

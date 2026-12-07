@@ -8,7 +8,9 @@ extern "C" {
 #define CIQ_COMPARISON_COUNT 5
 typedef struct {
     float hot_outlet,cylinder_inlet,mains_supply,tundish;
-    bool leak_wet,leak_alert,tundish_alert;
+    bool leak_wet,leak_alert,tundish_alert,leak_known;
+    int leak_adc;
+    uint64_t leak_count,leak_last_ms,live_sample_ms;
     float tundish_surge_delta;
     bool flow_known,flow_active,held,settling_timeout;
     uint64_t flow_edge_ms,flow_sequence,sample_ms;

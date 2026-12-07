@@ -63,9 +63,19 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddNumberToObject(s, "cylinder_inlet",    roundf(r->cylinder_inlet * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "mains_supply",      roundf(r->mains_supply * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "tundish",           roundf(r->tundish * 10.0f) / 10.0f);
-    cJSON_AddNullToObject(s, "leak");
-    cJSON_AddNullToObject(s, "leak_wet");
-    cJSON_AddNullToObject(s, "leak_alert");
+    cJSON_AddBoolToObject(s,"leak_known",r->leak_known);
+    if(r->leak_known){
+        cJSON_AddBoolToObject(s,"leak",r->leak_wet);
+        cJSON_AddBoolToObject(s,"leak_wet",r->leak_wet);
+        cJSON_AddBoolToObject(s,"leak_alert",r->leak_alert);
+    }else{
+        cJSON_AddNullToObject(s,"leak");
+        cJSON_AddNullToObject(s,"leak_wet");
+        cJSON_AddNullToObject(s,"leak_alert");
+    }
+    if(r->leak_known||r->leak_adc>=0)cJSON_AddNumberToObject(s,"leak_adc",r->leak_adc);
+    else cJSON_AddNullToObject(s,"leak_adc");
+    cJSON_AddBoolToObject(s,"leak_last_detected_wet",r->leak_wet);
     cJSON_AddNullToObject(s, "tundish_alert");
     cJSON_AddNumberToObject(s, "tundish_surge_delta", roundf(r->tundish_surge_delta * 10.0f) / 10.0f);
     cJSON_AddBoolToObject(s, "flow_known", r->flow_known);
@@ -80,6 +90,10 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddStringToObject(s,"flow_edge_mono_ms",stamp);
     snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->flow_sequence));
     cJSON_AddStringToObject(s,"flow_sequence",stamp);
+    snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->leak_count));
+    cJSON_AddStringToObject(s,"leak_count",stamp);
+    snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->leak_last_ms));
+    cJSON_AddStringToObject(s,"leak_last_mono_ms",stamp);
     snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->sample_ms));
     if(r->sample_ms)cJSON_AddStringToObject(s,"sample_mono_ms",stamp);
     else cJSON_AddNullToObject(s,"sample_mono_ms");
@@ -97,7 +111,9 @@ static cJSON *build_sensors_json(const calc_result_t *r)
         cJSON_AddNumberToObject(item,"gated_l",r->comparison_gated_l[i]);
         cJSON_AddItemToArray(comparison,item);
     }
-    cJSON_AddStringToObject(s, "leak_status", "not_installed");
+    cJSON_AddStringToObject(s,"leak_status",r->leak_known?(r->leak_wet?"wet":"dry_input"):"unknown");
+    cJSON_AddNumberToObject(s,"leak_gpio",6);
+    cJSON_AddNumberToObject(s,"flow_gpio",13);
     cJSON_AddStringToObject(s, "actuator_mode", "monitor_only");
     cJSON_AddNumberToObject(s, "flow_rate",         roundf(r->flow_rate_lpm * 10.0f) / 10.0f);
     cJSON_AddNumberToObject(s, "snapshot_usable",   roundf(r->snapshot_usable * 10.0f) / 10.0f);
