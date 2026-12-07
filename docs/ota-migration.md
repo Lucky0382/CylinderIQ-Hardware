@@ -55,3 +55,7 @@ Boot history is a bounded 212-byte versioned CRC32 NVS blob ciq_diag/boots_v1, c
 
 ## Amendment — S3 storage layout v2
 Supersedes earlier S3 slots: ota_0 0x10000/0x400000; ota_1 0x410000/0x400000; iq_events NVS 0x810000/0x100000; iq_spool reserved custom data subtype 0x40 at 0x910000/0x600000; otadata unchanged 0xfd0000/0x2000. Existing default NVS/PHY and C6/TapIQ layouts unchanged. Spool is not used. Inspect actual flash/table and make full private backup before one-time USB migration; inspect/provision the new event region deliberately blank after backup. No automatic application erase on storage error. This partition change cannot be applied with ordinary app-only OTA on the prior layout. Validate rollback image and CI artifacts before physical migration. No device flashed.
+
+
+## Amendment — 10-minute CIQ confirmation window
+The installed S3 has demonstrated authenticated OTA upload, activation, alternate-slot boot and automatic rollback after an unconfirmed trial. Laptop Wi-Fi can remain logically connected while traffic fails after the ESP reboot. The shared CIQ S3/C6 application guard now allows 600 seconds (10 minutes) after guard startup, as requested by the operator. Status reports trial_confirmation_window_s for firmware containing this change. Explicit confirmation is still required; the guard releases its task shortly after confirmation. Bootloader rollback on premature reset and upload/transport deadlines are unchanged. The timeout belongs to the newly booted application; older firmware retains its original timeout. TapIQ is unchanged.

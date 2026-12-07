@@ -43,6 +43,7 @@ void status_reply(int* status,char** response){
     cJSON_AddStringToObject(o,"boot",boot?boot->label:"unknown");
     cJSON_AddNumberToObject(o,"max_bytes",next?next->size:0);
     cJSON_AddBoolToObject(o,"trial_pending",iqota::trial_pending());
+    cJSON_AddNumberToObject(o,"trial_confirmation_window_s",iqota::trial_confirmation_window_s);
     cJSON_AddBoolToObject(o,"active",writer.active());
     cJSON_AddBoolToObject(o,"staged",writer.staged());
     cJSON_AddNumberToObject(o,"next",cursor.next());

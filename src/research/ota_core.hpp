@@ -2,6 +2,7 @@
 #include "esp_ota_ops.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/md.h"
@@ -11,6 +12,8 @@
 
 namespace iqota {
 using Digest=std::array<uint8_t,32>;
+// Research commissioning: allow time for manual Wi-Fi recovery and checks.
+inline constexpr uint32_t trial_confirmation_window_s=600;
 inline bool constant_equal(const uint8_t* a,const uint8_t* b,size_t n){
     uint8_t diff=0;for(size_t i=0;i<n;++i)diff|=a[i]^b[i];return diff==0;
 }
@@ -23,9 +26,13 @@ inline esp_err_t confirm_trial(){
 }
 // An unconfirmed trial must not silently become the accepted image.
 inline void trial_guard_task(void*){
-    vTaskDelay(pdMS_TO_TICKS(180000));
+    const int64_t deadline=esp_timer_get_time()+int64_t(trial_confirmation_window_s)*1000000;
+    // Release the guard stack shortly after confirmation.
+    while(trial_pending()&&esp_timer_get_time()<deadline)
+        vTaskDelay(pdMS_TO_TICKS(1000));
     if(trial_pending()){
-        ESP_LOGW("iqota","Trial not confirmed within 180s; requesting rollback");
+        ESP_LOGW("iqota","Trial not confirmed within %lu seconds; requesting rollback",
+                 static_cast<unsigned long>(trial_confirmation_window_s));
         const auto e=esp_ota_mark_app_invalid_rollback_and_reboot();
         ESP_LOGE("iqota","Rollback unavailable: %s; explicit recovery required",esp_err_to_name(e));
     }

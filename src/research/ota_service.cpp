@@ -96,6 +96,7 @@ esp_err_t ota_status_handler(httpd_req_t* req){
     cJSON_AddStringToObject(obj,"boot",boot?boot->label:"unknown");
     cJSON_AddNumberToObject(obj,"max_bytes",next?next->size:0);
     cJSON_AddBoolToObject(obj,"trial_pending",iqota::trial_pending());
+    cJSON_AddNumberToObject(obj,"trial_confirmation_window_s",iqota::trial_confirmation_window_s);
     cJSON_AddBoolToObject(obj,"staged",writer.staged());
     if(writer.staged()){cJSON_AddStringToObject(obj,"staged_sha256",sha);cJSON_AddNumberToObject(obj,"staged_bytes",writer.length());}
     else{cJSON_AddNullToObject(obj,"staged_sha256");cJSON_AddNullToObject(obj,"staged_bytes");}
