@@ -37,6 +37,7 @@
 #include "esp_zigbee_cluster.h"
 #include "esp_zigbee_endpoint.h"
 #include "zcl/esp_zigbee_zcl_command.h"
+#include "ezbee/core_types.h"
 #include "esp_timer.h"
 
 #include <string.h>
@@ -292,14 +293,16 @@ unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned li
 
 // All received attributes are tied to the IEEE identity resolved by the stack,
 // not to a legacy immersion slot or an unverified short address.
-// Normalize only documented, non-Green-Power address formats. Verify both
-// directions against the stack; callers still require the discovered IEEE/short pair.
+// The vendored SDK v2 compatibility callback returns native EZB address modes
+// (observed on hardware: SHORT=2), not the legacy ZCL address-type enumeration
+// (SHORT=0, SRC_ID_GPD=2). Interpret only native unicast source modes here.
+// Verify both directions against the stack; callers still require inventory match.
 static bool resolve_zcl_source(const esp_zb_zcl_addr_t& src,uint16_t& addr,ciq::Ieee& ieee){
-    if(src.addr_type==ESP_ZB_ZCL_ADDR_TYPE_SHORT){
+    if(src.addr_type==EZB_ADDR_MODE_SHORT){
         addr=src.u.short_addr;
         if(!addr||addr>=0xfff8)return false;
         esp_zb_ieee_address_by_short(addr,ieee.data());
-    }else if(src.addr_type==ESP_ZB_ZCL_ADDR_TYPE_IEEE){
+    }else if(src.addr_type==EZB_ADDR_MODE_EXT){
         memcpy(ieee.data(),src.u.ieee_addr,8);
         if(!ciq::valid_ieee(ieee))return false;
         addr=esp_zb_address_short_by_ieee(ieee.data());
@@ -326,7 +329,7 @@ static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8
         if(identity)++s_identity_diag[ZB_ID_ENDPOINT_REJECTED];
         return;
     }
-    if(src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT&&src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_IEEE){
+    if(src.addr_type!=EZB_ADDR_MODE_SHORT&&src.addr_type!=EZB_ADDR_MODE_EXT){
         if(identity)++s_identity_diag[ZB_ID_ADDRESS_REJECTED];
         return;
     }
