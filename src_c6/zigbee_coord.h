@@ -47,12 +47,14 @@ typedef struct {
     uint32_t multiplier,divisor;
     double value; // NaN if unavailable/stale/unscaled
 } zb_meter_field_t;
+enum { ZB_ID_SELECTED, ZB_ID_LOCK_FAILED, ZB_ID_ADDRESS_MISMATCH, ZB_ID_SUBMITTED, ZB_ID_LAST_TSN, ZB_ID_BASIC_RESPONSES, ZB_ID_LAST_RESPONSE_STATUS, ZB_ID_BASIC_VARIABLES, ZB_ID_LAST_ATTR_STATUS, ZB_ID_BASIC_ATTRIBUTES, ZB_ID_LAST_ATTR_ID, ZB_ID_LAST_ATTR_TYPE, ZB_ID_LAST_ATTR_SIZE, ZB_ID_LAST_FIRST_BYTE, ZB_ID_ENDPOINT_REJECTED, ZB_ID_ADDRESS_REJECTED, ZB_ID_IEEE_REJECTED, ZB_ID_INVENTORY_REJECTED, ZB_ID_PARSER_ACCEPTED, ZB_ID_PARSER_REJECTED, ZB_ID_COUNT };
 typedef struct {
     uint8_t ieee[8];
     bool address_known,model_verified;
     char manufacturer[33],model[33];
     uint64_t now_ms;
     zb_meter_field_t fields[5];
+    uint32_t identity_diag[ZB_ID_COUNT];
 } zb_metering_t;
 bool zigbee_coord_metering(unsigned index,zb_metering_t* out,unsigned* total);
 uint32_t zigbee_coord_meter_archive_drops(void);
