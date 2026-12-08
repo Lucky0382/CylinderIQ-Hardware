@@ -355,6 +355,13 @@ void switch_control_dispatch(const char *method,
             cJSON_AddBoolToObject(root,"model_verified",meter.model_verified)&&
             cJSON_AddStringToObject(root,"manufacturer",meter.manufacturer)&&cJSON_AddStringToObject(root,"model",meter.model)&&
             cJSON_AddStringToObject(root,"clock","c6_monotonic_ms")&&cJSON_AddStringToObject(root,"now_ms",stamp);
+        // Coordinator-wide diagnostics (not per-device); counters reset at boot.
+        auto* diag=ok?cJSON_AddObjectToObject(root,"identity_diagnostics"):nullptr;
+        ok=diag&&cJSON_AddStringToObject(diag,"scope","coordinator_boot");
+        const char* identity_names[]={"selected","lock_failed","address_mismatch","submitted","last_tsn","basic_responses","last_response_status","basic_variables","last_attr_status","basic_attributes","last_attr_id","last_attr_type","last_attr_size","last_first_byte","endpoint_rejected","address_rejected","ieee_rejected","inventory_rejected","parser_accepted","parser_rejected"};
+        static_assert(sizeof(identity_names)/sizeof(identity_names[0])==ZB_ID_COUNT,"identity diagnostic schema");
+        for(unsigned i=0;ok&&i<ZB_ID_COUNT;++i)
+            ok=cJSON_AddNumberToObject(diag,identity_names[i],meter.identity_diag[i])!=nullptr;
         const char* names[]={"relay","voltage_v","current_a","power_w","energy_kwh"};
         for(unsigned i=0;ok&&i<5;++i) {
             const auto& field=meter.fields[i];
