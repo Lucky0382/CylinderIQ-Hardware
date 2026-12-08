@@ -292,25 +292,46 @@ unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned li
 
 // All received attributes are tied to the IEEE identity resolved by the stack,
 // not to a legacy immersion slot or an unverified short address.
+// Normalize only documented, non-Green-Power address formats. Verify both
+// directions against the stack; callers still require the discovered IEEE/short pair.
+static bool resolve_zcl_source(const esp_zb_zcl_addr_t& src,uint16_t& addr,ciq::Ieee& ieee){
+    if(src.addr_type==ESP_ZB_ZCL_ADDR_TYPE_SHORT){
+        addr=src.u.short_addr;
+        if(!addr||addr>=0xfff8)return false;
+        esp_zb_ieee_address_by_short(addr,ieee.data());
+    }else if(src.addr_type==ESP_ZB_ZCL_ADDR_TYPE_IEEE){
+        memcpy(ieee.data(),src.u.ieee_addr,8);
+        if(!ciq::valid_ieee(ieee))return false;
+        addr=esp_zb_address_short_by_ieee(ieee.data());
+    }else return false;
+    if(!addr||addr>=0xfff8||!ciq::valid_ieee(ieee))return false;
+    ciq::Ieee resolved{};
+    esp_zb_ieee_address_by_short(addr,resolved.data());
+    return resolved==ieee&&esp_zb_address_short_by_ieee(ieee.data())==addr;
+}
 static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8_t dst,
                                    uint16_t cluster,const esp_zb_zcl_attribute_t& attr,ciq::MeterOrigin origin) {
     const bool identity=cluster==ciq::zcl_basic&&(attr.id==4||attr.id==5);
     if(identity){
         ++s_identity_diag[ZB_ID_BASIC_ATTRIBUTES];
+        s_identity_diag[ZB_ID_LAST_SRC_TYPE]=src.addr_type;
+        s_identity_diag[ZB_ID_LAST_SRC_EP]=ep;
+        s_identity_diag[ZB_ID_LAST_DST_EP]=dst;
         s_identity_diag[ZB_ID_LAST_ATTR_ID]=attr.id;
         s_identity_diag[ZB_ID_LAST_ATTR_TYPE]=attr.data.type;
         s_identity_diag[ZB_ID_LAST_ATTR_SIZE]=attr.data.size;
         s_identity_diag[ZB_ID_LAST_FIRST_BYTE]=attr.data.value&&attr.data.size?*static_cast<const uint8_t*>(attr.data.value):256;
     }
-    if(src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT||ep!=1||dst!=COORD_ENDPOINT){
+    if(ep!=1||dst!=COORD_ENDPOINT){
         if(identity)++s_identity_diag[ZB_ID_ENDPOINT_REJECTED];
         return;
     }
-    const uint16_t addr=src.u.short_addr;
-    if(!addr||addr>=0xfff8){if(identity)++s_identity_diag[ZB_ID_ADDRESS_REJECTED];return;}
-    ciq::Ieee ieee{};
-    esp_zb_ieee_address_by_short(addr,ieee.data());
-    if(!ciq::valid_ieee(ieee)){if(identity)++s_identity_diag[ZB_ID_IEEE_REJECTED];return;}
+    if(src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT&&src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_IEEE){
+        if(identity)++s_identity_diag[ZB_ID_ADDRESS_REJECTED];
+        return;
+    }
+    uint16_t addr=0xffff;ciq::Ieee ieee{};
+    if(!resolve_zcl_source(src,addr,ieee)){if(identity)++s_identity_diag[ZB_ID_IEEE_REJECTED];return;}
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
     bool matched=false;
     xSemaphoreTake(s_state_mutex,portMAX_DELAY);
@@ -344,20 +365,25 @@ static bool tapiq_model_verified(size_t i) {
            strcmp(s_meters[i].model,"TapIQ-Research")==0;
 }
 static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t& m) {
+    ++s_identity_diag[ZB_ID_CUSTOM_RECEIVED];
+    s_identity_diag[ZB_ID_CUSTOM_SRC_TYPE]=m.info.src_address.addr_type;
+    s_identity_diag[ZB_ID_CUSTOM_SRC_EP]=m.info.src_endpoint;
+    s_identity_diag[ZB_ID_CUSTOM_DST_EP]=m.info.dst_endpoint;
     if(m.info.status!=ESP_ZB_ZCL_STATUS_SUCCESS||m.info.cluster!=tapiq::sample_cluster||
        m.info.src_endpoint!=1||m.info.dst_endpoint!=COORD_ENDPOINT||
-       m.info.src_address.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT||
-       !m.data.value||m.data.size<2||m.data.size>62)return ESP_ERR_INVALID_ARG;
+       !m.data.value||m.data.size<2||m.data.size>62){
+        ++s_identity_diag[ZB_ID_CUSTOM_HEADER_REJECTED];return ESP_ERR_INVALID_ARG;
+    }
+    uint16_t addr=0xffff;ciq::Ieee ieee{};
+    if(!resolve_zcl_source(m.info.src_address,addr,ieee)){
+        ++s_identity_diag[ZB_ID_CUSTOM_ADDRESS_REJECTED];return ESP_ERR_INVALID_ARG;
+    }
     const auto* bytes=static_cast<const uint8_t*>(m.data.value);
-    if(size_t(bytes[0])+1!=m.data.size)return ESP_ERR_INVALID_ARG;
+    if(size_t(bytes[0])+1!=m.data.size){++s_identity_diag[ZB_ID_CUSTOM_DECODE_REJECTED];return ESP_ERR_INVALID_ARG;}
     const auto command=m.info.command.id;
     if(command==iqclock::response_cmd){
         iqclock::Response response;
         if(!s_clock_replies||!iqclock::decode_response(bytes+1,bytes[0],response))return ESP_ERR_INVALID_ARG;
-        const auto addr=m.info.src_address.u.short_addr;
-        if(!addr||addr>=0xfff8)return ESP_ERR_INVALID_ARG;
-        ciq::Ieee ieee{};esp_zb_ieee_address_by_short(addr,ieee.data());
-        if(!ciq::valid_ieee(ieee))return ESP_ERR_INVALID_ARG;
         bool verified=false;
         xSemaphoreTake(s_state_mutex,portMAX_DELAY);
         for(size_t i=0;i<s_inventory.count();++i){
@@ -372,10 +398,6 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
     if(command==tapota::response_cmd){
         tapota::Message reply;
         if(!tapota::decode(bytes+1,bytes[0],reply)||!reply.response||!s_tapota_replies)return ESP_ERR_INVALID_ARG;
-        const auto addr=m.info.src_address.u.short_addr;
-        if(!addr||addr>=0xfff8)return ESP_ERR_INVALID_ARG;
-        ciq::Ieee ieee{};esp_zb_ieee_address_by_short(addr,ieee.data());
-        if(!ciq::valid_ieee(ieee))return ESP_ERR_INVALID_ARG;
         bool verified=false;
         xSemaphoreTake(s_state_mutex,portMAX_DELAY);
         for(size_t i=0;i<s_inventory.count();++i){
@@ -391,11 +413,7 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
     const bool decoded=command==tapiq::sample_command?tapiq::decode_sample(bytes+1,bytes[0],sample):
         command==tapiq::ambient_command?tapiq::decode_ambient(bytes+1,bytes[0],ambient):
         command==2?tapiq::decode_event(bytes+1,bytes[0],event):false;
-    if(!decoded)return ESP_ERR_INVALID_ARG;
-    const auto addr=m.info.src_address.u.short_addr;
-    if(!addr||addr>=0xfff8)return ESP_ERR_INVALID_ARG;
-    ciq::Ieee ieee{};esp_zb_ieee_address_by_short(addr,ieee.data());
-    if(!ciq::valid_ieee(ieee))return ESP_ERR_INVALID_ARG;
+    if(!decoded){++s_identity_diag[ZB_ID_CUSTOM_DECODE_REJECTED];return ESP_ERR_INVALID_ARG;}
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
     bool accepted=false,fresh=false;ciq::TapRaw raw;
     xSemaphoreTake(s_state_mutex,portMAX_DELAY);
@@ -428,6 +446,7 @@ static esp_err_t accept_tapiq(const esp_zb_zcl_custom_cluster_command_message_t&
         const ciq::TapEventRecord r{ieee,event};
         if(!s_tap_events||xQueueSend(s_tap_events,&r,0)!=pdTRUE)return ESP_ERR_NO_MEM;
     }
+    ++s_identity_diag[accepted?ZB_ID_CUSTOM_ACCEPTED:ZB_ID_CUSTOM_UNACCEPTED];
     return accepted?ESP_OK:ESP_ERR_INVALID_STATE;
 }
 uint32_t ciq::tap_raw_queue_drops(){return s_raw_drops.load();}
