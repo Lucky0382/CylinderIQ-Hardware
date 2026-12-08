@@ -666,11 +666,42 @@ static esp_err_t handler_post_wifi_connect(httpd_req_t *req)
     const char *pass = (j_pass && cJSON_IsString(j_pass)) ? j_pass->valuestring : "";
 
     if(!ciq::commissioning_authorized(token)){cJSON_Delete(root);return commissioning_denied(req);}
-    wifi_connect_sta(ssid, pass);
+    const auto result=wifi_connect_sta(ssid,pass);
     cJSON_Delete(root);
-    return send_json_response(req, 200, "{\"ok\":true,\"message\":\"connecting\"}");
+    if(result!=ESP_OK){
+        char response[128];
+        snprintf(response,sizeof(response),"{\"error\":\"%s\"}",esp_err_to_name(result));
+        return send_json_response(req,result==ESP_ERR_INVALID_ARG?400:503,response);
+    }
+    return send_json_response(req,200,"{\"ok\":true,\"message\":\"connection requested; see /wifi/status\"}");
 }
 
+static esp_err_t handler_wifi_status(httpd_req_t* req){
+    const auto w=wifi_get_status();
+    auto* j=cJSON_CreateObject();
+    if(!j)return send_json_response(req,503,"{}");
+    cJSON_AddBoolToObject(j,"configured",w.configured);
+    cJSON_AddBoolToObject(j,"associated",w.associated);
+    cJSON_AddBoolToObject(j,"has_ip",w.has_ip);
+    cJSON_AddStringToObject(j,"ssid",w.ssid);
+    cJSON_AddStringToObject(j,"mac",w.mac);
+    if(w.has_ip)cJSON_AddStringToObject(j,"ip",w.ip);
+    else cJSON_AddNullToObject(j,"ip");
+    cJSON_AddNumberToObject(j,"mode",w.mode);
+    if(w.associated){
+        cJSON_AddNumberToObject(j,"rssi",w.rssi);
+        cJSON_AddNumberToObject(j,"channel",w.channel);
+    }else{
+        cJSON_AddNullToObject(j,"rssi");cJSON_AddNullToObject(j,"channel");
+    }
+    cJSON_AddNumberToObject(j,"disconnect_reason",w.disconnect_reason);
+    cJSON_AddNumberToObject(j,"disconnect_count",w.disconnect_count);
+    cJSON_AddStringToObject(j,"last_connect_error",esp_err_to_name(w.last_connect_error));
+    char* body=cJSON_PrintUnformatted(j);cJSON_Delete(j);
+    if(!body)return send_json_response(req,503,"{}");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    const auto result=send_json_response(req,200,body);free(body);return result;
+}
 // ── Route Table ────────────────────────────────────────────────
 static void diagnostic_archive(cJSON* parent,const char* key,const ciq::ArchiveInfo& a){
     auto* obj=cJSON_AddObjectToObject(parent,key);if(!obj)return;
@@ -917,6 +948,7 @@ static const httpd_uri_t s_routes[] = {
     // Web Dashboard (GET / and GET /index.html)
     { .uri = "/",                  .method = HTTP_GET,  .handler = handler_get_dashboard,           .user_ctx = NULL },
     { .uri = "/index.html",        .method = HTTP_GET,  .handler = handler_get_dashboard,           .user_ctx = NULL },
+    { .uri = "/wifi/status", .method = HTTP_GET, .handler = handler_wifi_status, .user_ctx = NULL },
     { .uri = "/wifi/connect",      .method = HTTP_POST, .handler = handler_post_wifi_connect,       .user_ctx = NULL },
 
     // CORS OPTIONS pre-flight

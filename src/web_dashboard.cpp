@@ -15,6 +15,7 @@ static const char s_dashboard_html[] = R"CIQHTML(<!doctype html>
 </div><h2>Live temperatures</h2><div class="livegrid"><div class="tile"><small>Hot outlet</small><strong id="live-hot">—</strong></div><div class="tile"><small>Cylinder inlet</small><strong id="live-inlet">—</strong></div><div class="tile"><small>Mains supply</small><strong id="live-mains">—</strong></div><div class="tile"><small>Tundish</small><strong id="live-tundish">—</strong></div></div><p>Live input updates approximately every second. Flow indicates mains movement, not necessarily a hot draw. A dry leak input cannot distinguish a disconnected rope. Alerts are local to this open page; no remote push or automatic valve action.</p></section>
 <section><button id="unlock">Unlock sensor commissioning</button><button id="close" disabled>Lock configuration</button><p id="auth" role="status">Read-only until physically authorised.</p><p>Use the external commissioning button, not reset or boot. Hold for 3 seconds after requesting access. Access expires after 5 minutes. Use only on a trusted local network.</p></section>
 <section><h2>OneWire sensor registry</h2><button id="refresh">Refresh health and sensors</button><p id="state" role="status">Checking local HTTP...</p><p id="registry">Not yet checked.</p><div id="sensors"></div><p>Identify sensors physically before assigning roles. Required temperature channels use a 1-second interval. Save each sensor individually; no automatic mapping.</p></section>
+<section><h2>Home network</h2><p id="lan-status" role="status">Reading station status…</p><pre id="lan-detail"></pre><a id="lan-link" hidden>Open CIQ on home network</a><p>The CIQ access point remains available. Configure only on your trusted local network. Password is visible for verification and is not included in status.</p><fieldset id="lan-fields" disabled><label>Home Wi-Fi SSID<input id="lan-ssid" maxlength="31" autocomplete="off"></label><label>Wi-Fi password (case sensitive)<input id="lan-pass" type="text" maxlength="63" autocomplete="off"></label><button id="lan-save">Connect to home Wi-Fi</button></fieldset><p id="lan-result" role="status">Unlock commissioning to change Wi-Fi settings.</p></section>
 <section><h2>S3 health</h2><pre id="health">Not yet checked.</pre><a href="/api/v1/diagnostics/s3">S3 diagnostics</a> · <a href="/api/v1/diagnostics/c6">C6 diagnostics</a> · <a href="/api/v1/ota/status">OTA status</a> · <a href="/api/v1/sensors">Registry JSON</a></section>
 <script>
 "use strict";
@@ -86,8 +87,38 @@ function controls(){
  el("unlock").disabled=busy||authorized||waitingUntil>Date.now();
  el("close").disabled=busy||!authorized;
  el("refresh").disabled=busy;
+ el("lan-fields").disabled=busy||!authorized;
  for(const v of rows.values())v.fields.disabled=busy||!authorized||!healthy;
 }
+let lanBusy=false, lanPrefilled=false;
+async function lanRefresh(){
+ if(lanBusy)return;
+ lanBusy=true;
+ try{
+ const s=await request("/wifi/status");
+ const connected=s.associated===true&&s.has_ip===true&&typeof s.ip==="string"&&/^\d{1,3}(\.\d{1,3}){3}$/.test(s.ip);
+ el("lan-status").textContent=connected?"LAN connected — "+s.ip:s.associated?"Associated — waiting for DHCP":s.configured?"Not associated — see reason below":"Station not configured or driver setup failed";
+ el("lan-status").className=connected?"good":"bad";
+ const reasons={2:"authentication expired",15:"four-way handshake timeout",200:"beacon timeout",201:"network not found",202:"authentication failed",203:"association failed",204:"handshake timeout",205:"connection failed"};
+ el("lan-detail").textContent="SSID: "+(s.ssid||"—")+"\nStation MAC: "+s.mac+"\nLast driver result: "+s.last_connect_error+"\nLast disconnect: "+s.disconnect_reason+" ("+(reasons[s.disconnect_reason]||"see ESP-IDF reason code")+")\nDisconnects: "+s.disconnect_count+"\nRSSI: "+(s.rssi??"—")+" dBm · Channel: "+(s.channel??"—");
+ if(!lanPrefilled){el("lan-ssid").value=s.ssid||"";lanPrefilled=true;}
+ el("lan-link").hidden=!connected;
+ if(connected){el("lan-link").href="http://"+s.ip+"/";el("lan-link").textContent="Open http://"+s.ip+"/";}
+ }catch(e){el("lan-status").textContent="Station status unavailable: "+e.message;el("lan-status").className="bad";el("lan-link").hidden=true;el("lan-detail").textContent="";}
+ finally{lanBusy=false;}
+}
+el("lan-save").onclick=async()=>{
+ if(!authorized||busy)return;
+ const ssid=el("lan-ssid").value,password=el("lan-pass").value;
+ const bytes=x=>new TextEncoder().encode(x).length;
+ if(bytes(ssid)<1||bytes(ssid)>31||bytes(password)<8||bytes(password)>63){el("lan-result").textContent="SSID 1–31 bytes; WPA2 password 8–63 bytes.";return;}
+ busy=true;controls();
+ try{
+ await request("/wifi/connect",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify({ssid,password})});
+ el("lan-result").textContent="Connection requested. Check actual status above.";
+ }catch(e){el("lan-result").textContent="Request not confirmed: "+e.message+". Check station status before retrying.";}
+ finally{el("lan-pass").value="";busy=false;controls();await lanRefresh();}
+};
 function authText(t,bad=false){el("auth").textContent=t;el("auth").className=bad?"bad":"muted";}
 async function checkAuth(){
  if(!token||busy)return;
@@ -181,6 +212,6 @@ async function refresh(rebuild=true){
 }
 el("refresh").onclick=()=>refresh();
 async function tick(){await checkAuth();await refresh(false);setTimeout(tick,5000);}
-refresh().then(()=>setTimeout(tick,5000));liveTick();
+refresh().then(()=>setTimeout(tick,5000));liveTick();lanRefresh();setInterval(lanRefresh,5000);
 </script></main></body></html>)CIQHTML";
 const char *get_dashboard_html(void){return s_dashboard_html;}

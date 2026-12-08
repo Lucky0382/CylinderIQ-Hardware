@@ -4,6 +4,8 @@
 #include "wifi_ap.h"
 
 #include <string.h>
+#include <atomic>
+#include <cstdio>
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -24,14 +26,20 @@ static EventGroupHandle_t s_wifi_event_group;
 
 static esp_netif_t *s_ap_netif  = NULL;
 static esp_netif_t *s_sta_netif = NULL;
-static char s_sta_ip[32] = {0};
+static std::atomic<bool> s_configured{false};
+static std::atomic<int> s_reason{0};
+static std::atomic<uint32_t> s_disconnects{0};
+static std::atomic<esp_err_t> s_connect_error{ESP_OK};
 static TimerHandle_t s_sta_retry_timer = NULL;
 
 static void sta_retry_timer_cb(TimerHandle_t xTimer)
 {
     (void)xTimer;
     ESP_LOGI(TAG, "Attempting STA reconnect to Home Wi-Fi...");
-    esp_wifi_connect();
+    if(!s_configured.load())return;
+    const auto e=esp_wifi_connect();
+    s_connect_error.store(e);
+    if(e!=ESP_OK && s_sta_retry_timer)xTimerStart(s_sta_retry_timer,0);
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
@@ -47,31 +55,36 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                      e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
         } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
             ESP_LOGW(TAG, "STA disconnected from Home Wi-Fi — will retry in 5s");
-            s_sta_ip[0] = '\0';
+            const auto* e=static_cast<const wifi_event_sta_disconnected_t*>(event_data);
+            s_reason.store(e?e->reason:0);
+            ++s_disconnects;
+            ESP_LOGW(TAG,"STA disconnect reason=%d",s_reason.load());
             xEventGroupClearBits(s_wifi_event_group, STA_CONNECTED_BIT);
-            if (s_sta_retry_timer) {
+            if (s_configured.load() && s_sta_retry_timer) {
                 xTimerStart(s_sta_retry_timer, 0);
             }
         }
     } else if (event_base == IP_EVENT) {
         if (event_id == IP_EVENT_STA_GOT_IP) {
             ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-            snprintf(s_sta_ip, sizeof(s_sta_ip), IPSTR, IP2STR(&event->ip_info.ip));
-            ESP_LOGI(TAG, "STA connected to Home Network! Local IP: %s", s_sta_ip);
+            ESP_LOGI(TAG,"STA connected to Home Network! Local IP: " IPSTR,IP2STR(&event->ip_info.ip));
+            s_connect_error.store(ESP_OK);
+            if(s_sta_retry_timer)xTimerStop(s_sta_retry_timer,0);
             xEventGroupSetBits(s_wifi_event_group, STA_CONNECTED_BIT);
+        } else if(event_id==IP_EVENT_STA_LOST_IP) {
+            xEventGroupClearBits(s_wifi_event_group,STA_CONNECTED_BIT);
         }
     }
 }
 
-static void nvs_save_sta_creds(const char *ssid, const char *pass)
-{
+static esp_err_t nvs_save_sta_creds(const char *ssid,const char *pass){
     nvs_handle_t h;
-    if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, "ssid", ssid);
-        nvs_set_str(h, "pass", pass);
-        nvs_commit(h);
-        nvs_close(h);
-    }
+    auto e=nvs_open("wifi",NVS_READWRITE,&h);
+    if(e!=ESP_OK)return e;
+    e=nvs_set_str(h,"ssid",ssid);
+    if(e==ESP_OK)e=nvs_set_str(h,"pass",pass);
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);return e;
 }
 
 static bool nvs_load_sta_creds(char *out_ssid, size_t ssid_len, char *out_pass, size_t pass_len)
@@ -84,39 +97,69 @@ static bool nvs_load_sta_creds(char *out_ssid, size_t ssid_len, char *out_pass, 
     return (err1 == ESP_OK && err2 == ESP_OK && strlen(out_ssid) > 0);
 }
 
-void wifi_connect_sta(const char *ssid, const char *password)
-{
-    if (!ssid || strlen(ssid) == 0) return;
-    ESP_LOGI(TAG, "Connecting to Home Wi-Fi: %s", ssid);
-
-    nvs_save_sta_creds(ssid, password ? password : "");
-
-    // Switch to APSTA mode if currently in pure AP mode
-    wifi_mode_t mode;
-    esp_wifi_get_mode(&mode);
-    if (mode != WIFI_MODE_APSTA) {
-        ESP_LOGI(TAG, "Switching Wi-Fi mode to AP+STA");
-        esp_wifi_set_mode(WIFI_MODE_APSTA);
+static esp_err_t apply_sta(const char *ssid,const char *password,bool persist){
+    if(!ssid||!password||strlen(ssid)<1||strlen(ssid)>31||
+       strlen(password)<8||strlen(password)>63)return ESP_ERR_INVALID_ARG;
+    if(persist){
+        const auto saved=nvs_save_sta_creds(ssid,password);
+        if(saved!=ESP_OK)return saved;
     }
-
-    wifi_config_t sta_cfg = {};
-    strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid));
-    if (password) {
-        strncpy((char *)sta_cfg.sta.password, password, sizeof(sta_cfg.sta.password));
+    // Stop scheduled retries while changing credentials.
+    s_configured.store(false);
+    if(s_sta_retry_timer)xTimerStop(s_sta_retry_timer,0);
+    xEventGroupClearBits(s_wifi_event_group,STA_CONNECTED_BIT);
+    wifi_mode_t mode=WIFI_MODE_NULL;
+    auto e=esp_wifi_get_mode(&mode);
+    if(e==ESP_OK&&mode!=WIFI_MODE_APSTA)e=esp_wifi_set_mode(WIFI_MODE_APSTA);
+    wifi_config_t sta_cfg{};
+    memcpy(sta_cfg.sta.ssid,ssid,strlen(ssid));
+    memcpy(sta_cfg.sta.password,password,strlen(password));
+    sta_cfg.sta.threshold.authmode=WIFI_AUTH_WPA2_PSK;
+    if(e==ESP_OK){
+        // Existing connection must be torn down before replacing station config.
+        esp_wifi_disconnect();
+        e=esp_wifi_set_config(WIFI_IF_STA,&sta_cfg);
     }
-    sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
-    esp_wifi_connect();
+    if(e==ESP_OK){
+        s_configured.store(true);
+        e=esp_wifi_connect();
+        if(e!=ESP_OK&&s_sta_retry_timer)xTimerStart(s_sta_retry_timer,0);
+    }
+    s_connect_error.store(e);
+    ESP_LOGI(TAG,"STA connect request: %s",esp_err_to_name(e));
+    return e;
 }
-
-bool wifi_get_sta_ip(char *out_ip, size_t max_len)
-{
-    if (s_sta_ip[0] != '\0') {
-        strncpy(out_ip, s_sta_ip, max_len);
-        return true;
+esp_err_t wifi_connect_sta(const char *ssid,const char *password){
+    return apply_sta(ssid,password,true);
+}
+ciq_wifi_status_t wifi_get_status(void){
+    ciq_wifi_status_t s{};
+    s.configured=s_configured.load();
+    s.disconnect_reason=s_reason.load();s.disconnect_count=s_disconnects.load();
+    s.last_connect_error=s_connect_error.load();
+    wifi_mode_t mode=WIFI_MODE_NULL;
+    if(esp_wifi_get_mode(&mode)==ESP_OK)s.mode=static_cast<int>(mode);
+    wifi_ap_record_t ap{};
+    s.associated=esp_wifi_sta_get_ap_info(&ap)==ESP_OK;
+    if(s.associated){s.rssi=ap.rssi;s.channel=ap.primary;}
+    wifi_config_t cfg{};
+    if(esp_wifi_get_config(WIFI_IF_STA,&cfg)==ESP_OK){
+        memcpy(s.ssid,cfg.sta.ssid,32);s.ssid[32]=0;
     }
-    return false;
+    uint8_t mac[6]{};
+    if(esp_wifi_get_mac(WIFI_IF_STA,mac)==ESP_OK)
+        snprintf(s.mac,sizeof(s.mac),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+    esp_netif_ip_info_t info{};
+    s.has_ip=s.associated&&s_sta_netif&&
+        (xEventGroupGetBits(s_wifi_event_group)&STA_CONNECTED_BIT)&&
+        esp_netif_get_ip_info(s_sta_netif,&info)==ESP_OK&&info.ip.addr!=0;
+    if(s.has_ip)snprintf(s.ip,sizeof(s.ip),IPSTR,IP2STR(&info.ip));
+    return s;
+}
+bool wifi_get_sta_ip(char *out_ip,size_t max_len){
+    const auto s=wifi_get_status();
+    if(!out_ip||!max_len||!s.has_ip)return false;
+    snprintf(out_ip,max_len,"%s",s.ip);return true;
 }
 
 void wifi_ap_init(void)
@@ -198,6 +241,7 @@ void wifi_ap_init(void)
 
     if (has_sta_creds) {
         ESP_LOGI(TAG, "Found saved Home Wi-Fi credentials for: %s. Connecting...", saved_ssid);
-        wifi_connect_sta(saved_ssid, saved_pass);
+        const auto e=apply_sta(saved_ssid,saved_pass,false);
+        s_connect_error.store(e);
     }
 }

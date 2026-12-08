@@ -1,6 +1,8 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,7 +28,15 @@ extern "C" {
 #define WIFI_AP_CHANNEL     1
 
 void wifi_ap_init(void);
-void wifi_connect_sta(const char *ssid, const char *password);
+esp_err_t wifi_connect_sta(const char *ssid, const char *password);
+typedef struct {
+    bool configured, associated, has_ip;
+    int mode, rssi, channel, disconnect_reason;
+    esp_err_t last_connect_error;
+    uint32_t disconnect_count;
+    char ip[16], mac[18], ssid[33];
+} ciq_wifi_status_t;
+ciq_wifi_status_t wifi_get_status(void);
 bool wifi_get_sta_ip(char *out_ip, size_t max_len);
 
 #ifdef __cplusplus
