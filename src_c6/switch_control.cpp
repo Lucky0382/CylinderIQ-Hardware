@@ -358,7 +358,7 @@ void switch_control_dispatch(const char *method,
         // Coordinator-wide diagnostics (not per-device); counters reset at boot.
         auto* diag=ok?cJSON_AddObjectToObject(root,"identity_diagnostics"):nullptr;
         ok=diag&&cJSON_AddStringToObject(diag,"scope","coordinator_boot");
-        const char* identity_names[]={"selected","lock_failed","address_mismatch","submitted","last_tsn","basic_responses","last_response_status","basic_variables","last_attr_status","basic_attributes","last_attr_id","last_attr_type","last_attr_size","last_first_byte","endpoint_rejected","address_rejected","ieee_rejected","inventory_rejected","parser_accepted","parser_rejected"};
+        const char* identity_names[]={"selected","lock_failed","address_mismatch","submitted","last_tsn","basic_responses","last_response_status","basic_variables","last_attr_status","basic_attributes","last_attr_id","last_attr_type","last_attr_size","last_first_byte","endpoint_rejected","address_rejected","ieee_rejected","inventory_rejected","parser_accepted","parser_rejected","last_src_type","last_src_ep","last_dst_ep","custom_received","custom_src_type","custom_src_ep","custom_dst_ep","custom_header_rejected","custom_address_rejected","custom_accepted","custom_decode_rejected","custom_unaccepted"};
         static_assert(sizeof(identity_names)/sizeof(identity_names[0])==ZB_ID_COUNT,"identity diagnostic schema");
         for(unsigned i=0;ok&&i<ZB_ID_COUNT;++i)
             ok=cJSON_AddNumberToObject(diag,identity_names[i],meter.identity_diag[i])!=nullptr;
