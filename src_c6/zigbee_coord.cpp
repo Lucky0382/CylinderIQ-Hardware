@@ -100,6 +100,8 @@ static std::atomic<uint32_t> s_raw_drops{0};
 static ciq::SetupProgress s_setup[32];
 static constexpr ciq::ReportingPlan s_reporting{};
 static uint64_t s_last_identity[32]{};
+// Coordinator-wide, boot-local identity diagnostics; independent atomic counters.
+static std::atomic<uint32_t> s_identity_diag[ZB_ID_COUNT]{};
 static uint8_t s_poll_phase[32]{};
 static zb_pair_state_t   s_pair = {false, SWITCH_TOP, 0};
 static TimerHandle_t     s_pair_timer = NULL;
@@ -292,20 +294,34 @@ unsigned zigbee_coord_inventory(unsigned offset,zb_discovered_t* out,unsigned li
 // not to a legacy immersion slot or an unverified short address.
 static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8_t dst,
                                    uint16_t cluster,const esp_zb_zcl_attribute_t& attr,ciq::MeterOrigin origin) {
-    if(src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT||ep!=1||dst!=COORD_ENDPOINT)return;
+    const bool identity=cluster==ciq::zcl_basic&&(attr.id==4||attr.id==5);
+    if(identity){
+        ++s_identity_diag[ZB_ID_BASIC_ATTRIBUTES];
+        s_identity_diag[ZB_ID_LAST_ATTR_ID]=attr.id;
+        s_identity_diag[ZB_ID_LAST_ATTR_TYPE]=attr.data.type;
+        s_identity_diag[ZB_ID_LAST_ATTR_SIZE]=attr.data.size;
+        s_identity_diag[ZB_ID_LAST_FIRST_BYTE]=attr.data.value&&attr.data.size?*static_cast<const uint8_t*>(attr.data.value):256;
+    }
+    if(src.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT||ep!=1||dst!=COORD_ENDPOINT){
+        if(identity)++s_identity_diag[ZB_ID_ENDPOINT_REJECTED];
+        return;
+    }
     const uint16_t addr=src.u.short_addr;
-    if(!addr||addr>=0xfff8)return;
+    if(!addr||addr>=0xfff8){if(identity)++s_identity_diag[ZB_ID_ADDRESS_REJECTED];return;}
     ciq::Ieee ieee{};
     esp_zb_ieee_address_by_short(addr,ieee.data());
-    if(!ciq::valid_ieee(ieee))return;
+    if(!ciq::valid_ieee(ieee)){if(identity)++s_identity_diag[ZB_ID_IEEE_REJECTED];return;}
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    bool matched=false;
     xSemaphoreTake(s_state_mutex,portMAX_DELAY);
     for(size_t i=0;i<s_inventory.count();++i) {
         const auto& d=*s_inventory.at(i);
         if(d.address_known&&d.address==addr&&d.ieee==ieee) {
+            matched=true;
             auto& state=s_meters[i];
             const bool accepted=ciq::meter_attribute(state,cluster,attr.id,attr.data.type,
                                  attr.data.value,attr.data.size,now);
+            if(identity)++s_identity_diag[accepted?ZB_ID_PARSER_ACCEPTED:ZB_ID_PARSER_REJECTED];
             if(state.moes()&&attr.data.value&&ciq::meter_schema(cluster,attr.id,attr.data.type,attr.data.size)){
                 ciq::MeterRecord r;r.ieee=ieee;r.boot=ciqdiag::history_error==ESP_OK?ciqdiag::history.total:0;
                 r.seq=++s_meter_seq;r.rx_ms=now;r.queue_drops=s_meter_drops.load();r.role_revision=s_roles.revision;
@@ -321,6 +337,7 @@ static void accept_meter_attribute(const esp_zb_zcl_addr_t& src,uint8_t ep,uint8
         }
     }
     xSemaphoreGive(s_state_mutex);
+    if(identity&&!matched)++s_identity_diag[ZB_ID_INVENTORY_REJECTED];
 }
 static bool tapiq_model_verified(size_t i) {
     return strcmp(s_meters[i].manufacturer,"Freeman")==0&&
@@ -565,9 +582,14 @@ static esp_err_t research_zcl_action(esp_zb_core_action_callback_id_t id,const v
             accept_meter_attribute(m.src_address,m.src_endpoint,m.dst_endpoint,m.cluster,m.attribute,ciq::MeterOrigin::report);
     } else if(id==ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID) {
         const auto& m=*static_cast<const esp_zb_zcl_cmd_read_attr_resp_message_t*>(message);
+        const bool basic=m.info.cluster==ciq::zcl_basic;
+        if(basic){++s_identity_diag[ZB_ID_BASIC_RESPONSES];s_identity_diag[ZB_ID_LAST_RESPONSE_STATUS]=m.info.status;}
         if(m.info.status==ESP_ZB_ZCL_STATUS_SUCCESS)
-            for(auto* v=m.variables;v;v=v->next)if(v->status==ESP_ZB_ZCL_STATUS_SUCCESS)
-                accept_meter_attribute(m.info.src_address,m.info.src_endpoint,m.info.dst_endpoint,m.info.cluster,v->attribute,ciq::MeterOrigin::read_response);
+            for(auto* v=m.variables;v;v=v->next){
+                if(basic){++s_identity_diag[ZB_ID_BASIC_VARIABLES];s_identity_diag[ZB_ID_LAST_ATTR_STATUS]=v->status;}
+                if(v->status==ESP_ZB_ZCL_STATUS_SUCCESS)
+                    accept_meter_attribute(m.info.src_address,m.info.src_endpoint,m.info.dst_endpoint,m.info.cluster,v->attribute,ciq::MeterOrigin::read_response);
+            }
     } else if(id==ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID) {
         const auto& m=*static_cast<const esp_zb_zcl_cmd_config_report_resp_message_t*>(message);
         ESP_LOGI(TAG,"Configure-report response cluster=0x%04x tsn=%u status=0x%02x",
@@ -588,6 +610,7 @@ bool zigbee_coord_metering(unsigned index,zb_metering_t* out,unsigned* total) {
     memcpy(out->manufacturer,m.manufacturer,sizeof(out->manufacturer));
     memcpy(out->model,m.model,sizeof(out->model));
     out->now_ms=static_cast<uint64_t>(esp_timer_get_time()/1000);
+    for(size_t i=0;i<ZB_ID_COUNT;++i)out->identity_diag[i]=s_identity_diag[i].load();
     const auto now=out->now_ms;
     const ciq::MeterValue raw[]={m.relay,m.volts,m.amps,m.watts,m.wh};
     const ciq::Scale scales[]={{1,1},m.voltage_scale,m.current_scale,m.power_scale,m.energy_scale};
@@ -714,7 +737,12 @@ static void metering_poll_task(void*) {
         }
         xSemaphoreGive(s_state_mutex);
         if(!attrs)continue;
-        if(!esp_zb_lock_acquire(pdMS_TO_TICKS(1000)))continue;
+        const bool basic=cluster==ciq::zcl_basic;
+        if(basic)++s_identity_diag[ZB_ID_SELECTED];
+        if(!esp_zb_lock_acquire(pdMS_TO_TICKS(1000))){
+            if(basic)++s_identity_diag[ZB_ID_LOCK_FAILED];
+            continue;
+        }
         // Check identity again under the Zigbee lock before routing.
         if(esp_zb_address_short_by_ieee(ieee.data())==address) {
             esp_zb_zcl_read_attr_cmd_t req{};
@@ -722,8 +750,9 @@ static void metering_poll_task(void*) {
             req.zcl_basic_cmd.dst_endpoint=1;req.zcl_basic_cmd.src_endpoint=COORD_ENDPOINT;
             req.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
             req.clusterID=cluster;req.attr_number=count;req.attr_field=attrs;
-            esp_zb_zcl_read_attr_cmd_req(&req);
-        }
+            const auto tsn=esp_zb_zcl_read_attr_cmd_req(&req);
+            if(basic){++s_identity_diag[ZB_ID_SUBMITTED];s_identity_diag[ZB_ID_LAST_TSN]=tsn;}
+        }else if(basic)++s_identity_diag[ZB_ID_ADDRESS_MISMATCH];
         esp_zb_lock_release();
     }
 }
