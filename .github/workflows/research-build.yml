@@ -1,7 +1,7 @@
 name: Research firmware checks
 on:
   push:
-    branches: [research-edition]
+    branches: [research-edition, v11r-recovery]
   workflow_dispatch:
 permissions:
   contents: read

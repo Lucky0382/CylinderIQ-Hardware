@@ -110,7 +110,7 @@ public:
             return;
         }
         if(r.mono_ms<stop_)return;
-        if(r.mono_ms-stop_>240000){done_=true;return;}
+        if(r.mono_ms-stop_>operational_gate_config().timeout_ms){done_=true;return;}
         if(!result_.before_seq)return;
         const auto flow=r.flow_sequence,baseline=result_.before.flow_sequence;
         if(flow<baseline||flow-baseline>2||!(r.flags&flow_known)){done_=true;return;}

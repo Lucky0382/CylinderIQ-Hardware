@@ -85,6 +85,10 @@ static cJSON *build_sensors_json(const calc_result_t *r)
     cJSON_AddBoolToObject(s, "held", r->held);
     cJSON_AddBoolToObject(s, "settling_timeout", r->settling_timeout);
     cJSON_AddBoolToObject(s, "valid", r->valid);
+    // Additive metadata; numeric compatibility fields remain unchanged.
+    cJSON_AddStringToObject(s, "estimate_quality", !r->valid ? "unavailable" :
+        r->held ? "historical_held" : "uncalibrated_thermal_proxy");
+    cJSON_AddStringToObject(s, "estimator_revision", "v11r-recovery-guard");
     cJSON_AddNumberToObject(s, "phase", r->phase);
     char stamp[24];
     snprintf(stamp,sizeof(stamp),"%llu",static_cast<unsigned long long>(r->flow_edge_ms));

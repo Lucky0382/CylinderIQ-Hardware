@@ -15,7 +15,7 @@ static const char* TAG="research_calc";
 static SemaphoreHandle_t s_mutex=nullptr;
 static calc_result_t s_result{};
 static ciq::GateConfig s_config; // agreed default 120 L, 42 C
-static ciq::FlowGate s_gate(s_config);
+static ciq::FlowGate s_gate(ciq::operational_gate_config(s_config));
 static ciq::ThresholdBank s_comparison(s_config);
 static_assert(CIQ_COMPARISON_COUNT == ciq::comparison_count, "comparison schema mismatch");
 static uint32_t s_revision=0;
@@ -62,7 +62,7 @@ void calc_run(void) {
     const auto s=sensors_get();
     const auto now=static_cast<uint64_t>(esp_timer_get_time()/1000);
     if(!s_revision_known||s_revision!=s.config_revision) {
-        s_gate=ciq::FlowGate(s_config);s_comparison=ciq::ThresholdBank(s_config);s_revision=s.config_revision;s_revision_known=true;
+        s_gate=ciq::FlowGate(ciq::operational_gate_config(s_config));s_comparison=ciq::ThresholdBank(s_config);s_revision=s.config_revision;s_revision_known=true;
         s_previous_tundish=NAN;s_tundish_ms=0;
     }
     const ciq::ThermalSample input{s.sample_ms,s.hot_outlet,s.cylinder_inlet,s.mains_supply,s.valid};

@@ -76,6 +76,27 @@ int main() {
     for(uint64_t t=3000;t<=30000;t+=1000) {
         r=drift.update(t,true,false,sample(t,50+(t-2000)/10000.0)); assert(r.held);
     }
+    // V11R regression: the short recovery plateau observed in the archive
+    // must not replace the pre-draw estimate; raw research estimates remain.
+    const auto cfg=operational_gate_config();
+    FlowGate v11(cfg);
+    auto v=v11.update(0,true,false,sample(0,50.94,40.13,12.375));
+    const double prior=v.displayed.litres;
+    v=v11.update(1000,true,true,sample(1000,63.125,17.0625,12.375));
+    assert(v.held && v.displayed.litres==prior);
+    v=v11.update(2000,true,false,sample(2000,62.375,15.5625,12.625));
+    for(uint64_t t=3000;t<1802000;t+=1000) {
+        v=v11.update(t,true,false,sample(t,51.1875,17.375,17.875));
+        assert(v.held && v.displayed.valid && v.displayed.litres==prior);
+    }
+    v=v11.update(1802000,true,false,sample(1802000,51.1875,17.375,17.875));
+    assert(!v.held && v.phase==Phase::idle && v.displayed.valid);
+    FlowGate uncertain(cfg);
+    uncertain.update(0,true,false,sample(0));
+    uncertain.update(1000,true,true,sample(1000));
+    uncertain.update(2000,true,false,sample(2000));
+    v=uncertain.update(2702000,true,false,sample(2702000));
+    assert(v.held && v.timed_out && !v.displayed.valid);
     assert(average_flow_lpm(2.5,30000).lpm==5);
     assert(!average_flow_lpm(2.5,0).valid);
     assert(!average_flow_lpm(-1,1000).valid);

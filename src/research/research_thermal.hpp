@@ -41,6 +41,15 @@ struct GateConfig {
     double target_c = 42.0;
     double capacity_l = 120.0;
 };
+// V11R operational recovery guard. The legacy threshold bank keeps its
+// original timing for research comparability. These are provisional limits
+// informed by the observed ~30-minute pipe transient, not calibrated accuracy.
+inline GateConfig operational_gate_config(GateConfig c = {}) {
+    c.min_hold_ms = 30 * 60 * 1000;
+    c.stable_ms = 2 * 60 * 1000;
+    c.timeout_ms = 45 * 60 * 1000;
+    return c;
+}
 enum class Phase { idle, flowing, settling, flow_unknown };
 struct GateOutput {
     Phase phase;
